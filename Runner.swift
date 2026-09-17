@@ -1389,8 +1389,18 @@ final class Runner: ObservableObject {
         }
     }
 
-    /// Checks the local Plex server's updater endpoint for a pending update.
+    /// Checks whether a newer Plex Media Server build is available, by comparing the
+    /// running server's version against the newest build plex.tv publishes for macOS.
     /// Reads .LocalAdminToken directly — no configuration required.
+    ///
+    /// This deliberately does *not* use the server's own `/updater/status`. On macOS
+    /// the Plex app self-updates through Sparkle rather than Plex's internal updater,
+    /// so `/updater/status` answers `size: 0` even with a release pending — confirmed
+    /// against a forced `PUT /updater/check?download=0`, which refreshed `checkedAt`
+    /// and still reported nothing while the server sat a full release behind. That made
+    /// the Plex badge a permanent false negative (zero hits in a month of logs, while
+    /// the macOS/SAB/CloudKey checks fired normally). Comparing versions is what Plex
+    /// Web itself does, and it works regardless of platform.
     private func checkPlexUpdate() {
         guard isEnabled("plex") else { return }
         let tokenFile = NSHomeDirectory() +
@@ -1398,23 +1408,78 @@ final class Runner: ObservableObject {
         guard let token = try? String(contentsOfFile: tokenFile, encoding: .utf8)
                                   .trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else { return }
-        guard let base = serviceBase("plex"), let url = URL(string: "\(base)/updater/status") else { return }
+        guard let base = serviceBase("plex"), let url = URL(string: "\(base)/") else { return }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
         URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            guard let data,
+            guard let self, let data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let mc   = json["MediaContainer"] as? [String: Any]
+                  let mc      = json["MediaContainer"] as? [String: Any],
+                  let running = mc["version"] as? String, !running.isEmpty
             else { return }
-            let hasUpdate = (mc["size"] as? Int ?? 0) > 0
-            DispatchQueue.main.async {
-                if hasUpdate && !(self?.plexUpdateAvailable ?? false) {
-                    AppLog.shared.write("Update available: Plex")
+            self.fetchLatestPlexVersion { [weak self] latest in
+                guard let latest else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let hasUpdate = self.plexVersion(latest, isNewerThan: running)
+                    if hasUpdate && !self.plexUpdateAvailable {
+                        AppLog.shared.write("Update available: Plex \(latest) (running \(running))")
+                    }
+                    self.plexUpdateAvailable = hasUpdate
                 }
-                self?.plexUpdateAvailable = hasUpdate
             }
         }.resume()
+    }
+
+    /// Fetches the newest Plex Media Server build plex.tv publishes for macOS on the
+    /// server's configured update channel. Anonymous — no Plex account token needed.
+    /// Silent no-op (nil) on any failure, so a plex.tv outage never moves the badge.
+    private func fetchLatestPlexVersion(_ completion: @escaping (String?) -> Void) {
+        var path = "https://plex.tv/api/downloads/5.json"
+        if plexOnBetaChannel { path += "?channel=plexpass" }
+        guard let url = URL(string: path) else { completion(nil); return }
+        URLSession.shared.dataTask(with: URLRequest(url: url, timeoutInterval: 10)) { data, _, _ in
+            guard let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let computer = json["computer"] as? [String: Any],
+                  let mac      = computer["MacOS"] as? [String: Any],
+                  let version  = mac["version"] as? String, !version.isEmpty
+            else { completion(nil); return }
+            completion(version)
+        }.resume()
+    }
+
+    /// Whether PMS is set to the Plex Pass (beta) update channel — a non-zero
+    /// `ButlerUpdateChannel` in Plex's own preferences domain. Absent or unreadable
+    /// means the public channel, which is both the default and the safe assumption:
+    /// at worst a beta build is missed, never a spurious badge.
+    private var plexOnBetaChannel: Bool {
+        guard let defaults = UserDefaults(suiteName: "com.plexapp.plexmediaserver"),
+              let raw = defaults.object(forKey: "ButlerUpdateChannel") else { return false }
+        if let n = raw as? Int    { return n != 0 }
+        if let s = raw as? String { return (Int(s) ?? 0) != 0 }
+        return false
+    }
+
+    /// Compares two Plex build strings ("1.43.4.10903-e5521bd8c") numerically, component
+    /// by component, ignoring the trailing commit hash. True when `lhs` is strictly newer.
+    /// Malformed or non-numeric input compares as not-newer, so a parse failure can only
+    /// ever suppress the badge — it can't raise a false one.
+    private func plexVersion(_ lhs: String, isNewerThan rhs: String) -> Bool {
+        func components(_ s: String) -> [Int]? {
+            guard let head = s.split(separator: "-").first else { return nil }
+            let parts = head.split(separator: ".").map { Int($0) }
+            guard !parts.isEmpty, !parts.contains(where: { $0 == nil }) else { return nil }
+            return parts.compactMap { $0 }
+        }
+        guard let a = components(lhs), let b = components(rhs) else { return false }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
     }
 
     func updatePlex() {
