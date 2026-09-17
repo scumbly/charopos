@@ -13,8 +13,8 @@ import Security
 ///   GET  /log/<choice>        -> full log snapshot for one source
 ///   GET  /update/remote-app   -> zip of the companion Remote app (self-update)
 ///   POST /run/<id>, /run/boot, /stop/<id>, /mount/<id>, /unmount/<id>
-///   POST /run/{kickstart, reboot-force, cloudkey-update, plex-update,
-///              pihole-update}, /run/dsm-update-single/<id>
+///   POST /run/{kickstart, reboot-force, cloudkey-update, pihole-update},
+///              /run/dsm-update-single/<id>
 /// Public (no token; the dashboard shell must load before a token is stored):
 ///   GET  /, /index.html, /icon.png, /artwork.png, /menubar-icon-*.png
 /// The token is CSPRNG-generated on first launch (constant-time compared) and
@@ -274,10 +274,6 @@ final class APIServer {
         case ("POST", "/run/cloudkey-update"):
             AppLog.shared.write("Remote: CloudKey firmware update")
             runner.updateCloudKey()
-            return response(200, ["ok": true])
-        case ("POST", "/run/plex-update"):
-            AppLog.shared.write("Remote: Plex update apply")
-            runner.updatePlex()
             return response(200, ["ok": true])
         case ("POST", "/run/pihole-update"):
             AppLog.shared.write("Remote: PiHole update (pihole -up over SSH)")

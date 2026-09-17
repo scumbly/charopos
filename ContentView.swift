@@ -300,10 +300,13 @@ struct ContentView: View {
         }
     }
 
+    /// Whether this service's update can be *applied* from Charopos. False for
+    /// link-style updates (Plex, Overseerr, Tautulli) — tapping those opens the
+    /// service's own UI instead, where its updater lives.
     private func serviceUpdateIsAction(_ id: String) -> Bool {
         switch id {
         case "sonarr", "radarr", "lidarr", "prowlarr", "sab",
-             "cloudkey", "plex", "pihole": return true
+             "cloudkey", "pihole": return true
         default: return false
         }
     }

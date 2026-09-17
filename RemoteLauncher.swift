@@ -982,7 +982,7 @@ struct RemoteContentView: View {
     private func remoteServiceUpdateIsAction(_ id: String) -> Bool {
         switch id {
         case "sonarr", "radarr", "lidarr", "prowlarr", "sab",
-             "cloudkey", "plex", "pihole": return true
+             "cloudkey", "pihole": return true
         default: return false
         }
     }
@@ -993,7 +993,6 @@ struct RemoteContentView: View {
         case "sonarr", "radarr", "lidarr", "prowlarr": return "arr"
         case "sab":      return "sab-update"
         case "cloudkey": return "cloudkey-update"
-        case "plex":     return "plex-update"
         case "pihole":   return "pihole-update"
         default: return id
         }

@@ -1482,25 +1482,12 @@ final class Runner: ObservableObject {
         return false
     }
 
-    func updatePlex() {
-        let tokenFile = NSHomeDirectory() +
-            "/Library/Application Support/Plex Media Server/.LocalAdminToken"
-        guard let token = try? String(contentsOfFile: tokenFile, encoding: .utf8)
-                                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty,
-              let base = serviceBase("plex"),
-              let url = URL(string: "\(base)/updater/apply?tonight=0") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.httpMethod = "PUT"
-        req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            DispatchQueue.main.async {
-                AppLog.shared.write("Plex update apply: \(ok ? "triggered" : "failed")")
-                if ok { self?.plexUpdateAvailable = false }
-            }
-        }.resume()
-    }
+    // Plex has no apply path. The Mac build updates through Sparkle, so the old
+    // updatePlex() — a PUT to /updater/apply — was a no-op that reported success
+    // and optimistically cleared the badge. Plex is now a link-style update like
+    // Overseerr/Tautulli: the pill carries `update: true` with no `updateScript`,
+    // and every surface opens Plex so its own updater prompt appears on the
+    // device the user is actually holding. See checkPlexUpdate().
 
     /// Polls the local Plex server for the number of active streams.
     /// Reads .LocalAdminToken directly — no configuration required.
@@ -2968,7 +2955,6 @@ final class Runner: ObservableObject {
         case "sab":
             if let item = Self.items.first(where: { $0.id == "sab-update" }) { run(item) }
         case "cloudkey": updateCloudKey()
-        case "plex":     updatePlex()
         case "pihole":   updatePiHole()
         default: break
         }
@@ -4265,7 +4251,9 @@ final class Runner: ObservableObject {
             if let link = s.openURL ?? s.url { d["url"] = link }
             if let b = badge(for: s.id) { d["badge"] = b }
             if s.id == "cloudkey" && cloudKeyUpdateAvailable { d["update"] = true; d["updateScript"] = "cloudkey-update" }
-            if s.id == "plex"     && plexUpdateAvailable     { d["update"] = true; d["updateScript"] = "plex-update" }
+            // No `updateScript`: Plex can't be applied remotely (Sparkle), so the web
+            // dialog hides "Run Update" and offers only "Open Plex".
+            if s.id == "plex"     && plexUpdateAvailable     { d["update"] = true }
             // PiHole update runs `sudo pihole -up` over SSH (no update API).
             if s.id == "pihole"   && piholeUpdateAvailable   { d["update"] = true; d["updateScript"] = "pihole-update" }
             if (s.id == "plex" && plexStreamCount != nil) || (s.id == "jellyfin" && jellyfinStreamCount != nil) { d["streaming"] = true }
