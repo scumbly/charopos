@@ -9,8 +9,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# --release additionally packages both signed bundles into ../Charopos-<ver>.zip,
-# ready to attach to a GitHub release. Plain `./build.sh` just builds in place.
+# Plain `./build.sh` bumps the version and builds the installed apps in place.
+# --release packages the *current* version into ../Charopos-<ver>.zip for a GitHub
+# release: always with the public ./Scripts, and in a staging folder, so personal
+# scripts can't end up in the download and the installed apps aren't touched.
 MAKE_RELEASE=0
 for arg in "$@"; do
     case "$arg" in
@@ -27,9 +29,15 @@ MINOR=0
 if [[ -f "$MINOR_FILE" ]]; then
     PREV=$(tr -cd '0-9' < "$MINOR_FILE")   # digits only: junk in the file would abort the arithmetic under set -e
     MINOR=$(( ${PREV:--1} + 1 ))
+    [[ $MAKE_RELEASE -eq 1 ]] && MINOR=${PREV:-0}
 fi
-echo "$MINOR" > "$MINOR_FILE"
 BUILD_DATE=$(date +%y%m%d)
+if [[ $MAKE_RELEASE -eq 1 ]]; then
+    # Same stamp as the build that was tested and committed.
+    BUILD_DATE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)
+else
+    echo "$MINOR" > "$MINOR_FILE"
+fi
 VERSION="${MAJOR}.${MINOR}.${BUILD_DATE}"
 echo "Version: $VERSION"
 
@@ -48,11 +56,18 @@ SWIFTEOF
 
 APP="../Charopos.app"
 REMOTE_APP="../Charopos Remote.app"
+if [[ $MAKE_RELEASE -eq 1 ]]; then
+  STAGE=$(mktemp -d)
+  trap 'rm -rf "$STAGE"' EXIT
+  APP="$STAGE/Charopos.app"
+  REMOTE_APP="$STAGE/Charopos Remote.app"
+fi
 
 # Source-of-truth scripts: prefer the user's "../Original Scripts" (personal copies,
 # never modified by the build), else the committed generic reference scripts in
 # ./Scripts (so a fresh clone builds and a stranger gets working actions out of the box).
-if [[ -d "../Original Scripts" ]]; then
+# A release always uses ./Scripts.
+if [[ $MAKE_RELEASE -eq 0 && -d "../Original Scripts" ]]; then
   SCRIPTS_FROM="../Original Scripts"
 else
   SCRIPTS_FROM="Scripts"
@@ -204,6 +219,12 @@ if [[ $MAKE_RELEASE -eq 1 ]]; then
             exit 1
         fi
     done
+    if ! diff -r Scripts "$VERIFY_DIR/$REL_NAME/Charopos.app/Contents/Resources/scripts" >&2; then
+        echo "ERROR: the archive's scripts are not the public ones in ./Scripts" >&2
+        rm -rf "$VERIFY_DIR"
+        rm -f "$REL_ZIP"
+        exit 1
+    fi
     LEFTOVER=$(unzip -l "$REL_ZIP" | grep -c "/\._" || true)
     if [[ "$LEFTOVER" -ne 0 ]]; then
         echo "ERROR: $LEFTOVER AppleDouble file(s) in the archive" >&2
@@ -211,7 +232,7 @@ if [[ $MAKE_RELEASE -eq 1 ]]; then
         exit 1
     fi
     rm -rf "$VERIFY_DIR" "$REL_DIR"
-    echo "Release archive: ${REL_ZIP#../} ($(du -h "$REL_ZIP" | cut -f1)) — both bundles verified, no metadata files"
+    echo "Release archive: ${REL_ZIP#../} ($(du -h "$REL_ZIP" | cut -f1)) — both bundles verified, public scripts only, no metadata files"
 fi
 
 echo "Done. Built version ${VERSION}."
