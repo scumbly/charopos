@@ -509,11 +509,11 @@ struct ContentView: View {
                             // Space/Return) and announced as a control by VoiceOver.
                             let pill = Button {
                                 if runner.serviceHealth[service.id] == false {
-                                    showIssue(cause)
+                                    showIssue(cause, service.label, actionURL)
                                 } else if hasUpdate && isAction {
                                     pendingUpdate = UpdateAction(id: service.id, label: service.label, url: actionURL, scriptItem: nil, nasId: nil)
                                 } else if cause != nil {
-                                    showIssue(cause)
+                                    showIssue(cause, service.label, actionURL)
                                 } else if let url = pillURL {
                                     NSWorkspace.shared.open(url)
                                 }
@@ -579,14 +579,14 @@ struct ContentView: View {
                                 + (packages == nil ? "" : ", package updates available")
                             let pill = Button {
                                 if cause?.key == "crashed" {
-                                    showIssue(cause)   // remounting won't help a crashed volume
+                                    showIssue(cause, nas.label, nas.openURL)   // remounting won't help a crashed volume
                                 } else if nasState == "red" {
                                     confirmAction = ConfirmAction(id: nas.id, label: nas.label, kind: .nas)
                                 } else if nasHasUpdate,
                                    let item = Runner.items.first(where: { $0.id == "dsm-update" }) {
                                     pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id, packages: packages)
                                 } else if nasState == "orange", let cause {
-                                    showIssue(cause)
+                                    showIssue(cause, nas.label, nas.openURL)
                                 } else if let packages {
                                     shownIssue = packages
                                 } else if let url = nasURL {
@@ -788,8 +788,11 @@ struct ContentView: View {
     private static let issueRowHeight: CGFloat = 24
 
     /// Open the explanation for the issue a light belongs to.
-    private func showIssue(_ cause: LightCause?) {
-        shownIssue = runner.lightIssues.first { $0.id == cause?.key }
+    /// It always offers that light's own page, even when others share the cause.
+    private func showIssue(_ cause: LightCause?, _ label: String, _ url: String?) {
+        guard var issue = runner.lightIssues.first(where: { $0.id == cause?.key }) else { return }
+        if let url, !url.isEmpty { issue.openLabel = "Open \(label)"; issue.openURL = url }
+        shownIssue = issue
     }
 
     /// Three rows, or three and a half when there are more: the cut-off row shows

@@ -57,8 +57,8 @@ struct RemoteIssue: Identifiable, Equatable {
     let detail: String
     let severe: Bool
     let link: String
-    let openLabel: String
-    let openURL: String
+    var openLabel: String
+    var openURL: String
     let runLabel: String
     let runPath: String
 }
@@ -593,13 +593,16 @@ struct RemoteContentView: View {
                                     let svcURL = service.url.flatMap { $0.isEmpty ? nil : URL(string: $0) }
                                     // Real Button (mirrors the server app): keyboard-operable + a proper
                                     // VoiceOver control, replacing the old onTapGesture.
+                                    let explained: RemoteIssue? = issue(service.issueKey, service.label, service.url)
                                     let pill = Button {
-                                        if hasUpdate && isAction {
+                                        if !service.ok, let explained {
+                                            shownIssue = explained
+                                        } else if hasUpdate && isAction {
                                             pendingUpdate = RemoteUpdateAction(id: service.id, label: service.label, url: service.url, runPath: "/run/\(remoteServiceUpdateScriptId(service.id))", singleRunPath: nil)
+                                        } else if let explained {
+                                            shownIssue = explained
                                         } else if let url = svcURL {
                                             NSWorkspace.shared.open(url)
-                                        } else if lightsConnected {
-                                            showIssue(service.issueKey)
                                         }
                                     } label: {
                                     HStack(spacing: 4) {
@@ -724,17 +727,20 @@ struct RemoteContentView: View {
                                         : "offline"
                                     let nasURL = nas.url.flatMap { $0.isEmpty ? nil : URL(string: $0) }
                                     let a11y: String = "\(nas.label), \(nasWord)" + a11yIssue + a11yUpdate
+                                    let explained: RemoteIssue? = nas.mountable ? nil : issue(nas.issueKey, nas.label, nas.url)
                                     let pill = Button {
-                                        if nasHasUpdate {
+                                        if nas.state == "red", let explained {
+                                            shownIssue = explained
+                                        } else if nasHasUpdate {
                                             pendingUpdate = RemoteUpdateAction(id: nas.id, label: nas.label, url: nas.url, runPath: "/run/dsm-update", singleRunPath: "/run/dsm-update-single/\(nas.id)", packages: packages)
                                         } else if nas.mountable, lightsConnected {
                                             pendingVolume = nas
+                                        } else if let explained {
+                                            shownIssue = explained
                                         } else if let packages {
                                             shownIssue = packages
                                         } else if let url = nasURL {
                                             NSWorkspace.shared.open(url)
-                                        } else if lightsConnected {
-                                            showIssue(nas.issueKey)
                                         }
                                     } label: {
                                     HStack(spacing: 4) {
@@ -1000,10 +1006,12 @@ struct RemoteContentView: View {
             .help(label)
     }
 
-    /// Explain a light that has no web page to open instead.
-    private func showIssue(_ key: String) {
-        guard !key.isEmpty else { return }
-        shownIssue = model.issues.first { $0.id == key }
+    /// The explanation behind a light, with a button for that light's own page.
+    /// nil = nothing wrong, not checked yet, or a server too old to say.
+    private func issue(_ key: String, _ label: String, _ url: String?) -> RemoteIssue? {
+        guard model.connected, !key.isEmpty, var issue = model.issues.first(where: { $0.id == key }) else { return nil }
+        if let url, !url.isEmpty { issue.openLabel = "Open \(label)"; issue.openURL = url }
+        return issue
     }
 
     /// Shows `shownIssue`. Lives on the window, not the banner: package lists open

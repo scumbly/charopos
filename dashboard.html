@@ -852,6 +852,7 @@ function render(s) {
       <button class="infobtn" onclick="showInfo('${it.id}')">ⓘ</button></div>`;
   }).join("");
 
+  issueInfo = Object.fromEntries((s.issues || []).map(i => [i.id, i]));
   const newServices = (s.services || []).map(sv => {
     const queued  = sv.badge > 0 && !sv.streaming;
     const cls     = sv.pending   ? "idle"
@@ -878,8 +879,8 @@ function render(s) {
     }
     const active = sv.id === embedId ? ' active-embed' : '';
     const noEmb = NO_EMBED.has(sv.id) ? ' no-embed' : '';
-    if (!sv.url && sv.issueKey)
-      return `<a href="#" class="${cls}${noEmb}"${aria}${tip}${badgeAttr} onclick="showIssue('${escArg(sv.issueKey)}');return false;">${badgeHtml}<span>${escHtml(sv.label)}</span></a>`;
+    if (issueInfo[sv.issueKey])
+      return `<a href="#" class="${cls}${active}${noEmb}"${aria} data-id="${escHtml(sv.id)}"${tip}${badgeAttr} onclick="showIssueDialog('${escArg(sv.issueKey)}','${escArg(sv.label)}','${escArg(sv.url || "")}','${escArg(sv.id)}');return false;">${badgeHtml}<span>${escHtml(sv.label)}</span></a>`;
     return sv.url
       ? `<a href="#" class="${cls}${active}${noEmb}"${aria} data-id="${sv.id}" onclick="openEmbed('${escArg(sv.url)}','${escArg(sv.label)}','${escArg(sv.id)}');return false;"${tip}${badgeAttr}>${badgeHtml}<span>${escHtml(sv.label)}</span></a>`
       : `<span class="${cls}${noEmb}"${tip}${badgeAttr}${aria} role="img">${badgeHtml}${escHtml(sv.label)}</span>`;
@@ -908,6 +909,8 @@ function render(s) {
     const tipText = nas.issue || nas.packagesTitle || nas.url;
     const tip = tipText ? ` title="${escHtml(tipText)}"` : "";
     const aria = ` aria-label="${escHtml(nas.label)}, ${escHtml(nasStatusWord(nas))}"`;
+    if (!nas.mountable && issueInfo[nas.issueKey] && (nas.state === "red" || !nas.update))
+      return `<a href="#" class="${cls} no-embed"${aria}${tip} onclick="showIssueDialog('${escArg(nas.issueKey)}','${escArg(nas.label)}','${escArg(nas.url || "")}','${escArg(nas.id)}',true);return false;">${escHtml(nas.label)}</a>`;
     if (nas.update)
       return `<a href="#" class="${cls}"${aria} onclick="showNASUpdateDialog('${escArg(nas.label)}','${escArg(nas.id)}','${escArg(nas.url)}');return false;">${escHtml(nas.label)}</a>`;
     if (nas.packagesTitle)
@@ -919,8 +922,6 @@ function render(s) {
       // Volumes aren't iframe-able, so tag them no-embed to hide them in tab mode.
       return `<a href="#" class="${cls} no-embed"${aria}${tip} onclick="confirmVolume('${escArg(nas.id)}','${escArg(nas.label)}',${mounted});return false;">${escHtml(nas.label)}</a>`;
     }
-    if (!nas.url && nas.issueKey)
-      return `<a href="#" class="${cls}${noEmb}"${aria}${tip} onclick="showIssue('${escArg(nas.issueKey)}');return false;">${escHtml(nas.label)}</a>`;
     return nas.url
       ? `<a href="#" class="${cls}${active}${noEmb}"${aria} data-id="${nas.id}" onclick="openEmbed('${escArg(nas.url)}','${escArg(nas.label)}','${escArg(nas.id)}',${nas.noEmbed ? 'true' : 'false'});return false;"${tip}>${escHtml(nas.label)}</a>`
       : `<span class="${cls}${noEmb}"${tip}${aria} role="img">${escHtml(nas.label)}</span>`;
@@ -929,7 +930,7 @@ function render(s) {
 
   // Rebuilt only when the wording changes, so an opened explanation stays open.
   const issuesHTML = (s.issues || []).map(i =>
-    `<details class="${i.severe ? 'severe' : ''}" data-key="${escHtml(i.id)}"><summary>${escHtml(i.title)}</summary><p>${escHtml(i.detail)}</p>`
+    `<details class="${i.severe ? 'severe' : ''}"><summary>${escHtml(i.title)}</summary><p>${escHtml(i.detail)}</p>`
     + (i.runPath ? `<button onclick="act('POST','${escArg(i.runPath)}')">${escHtml(i.runLabel)}</button>` : '')
     + (/^https?:/.test(i.openURL || '') ? `<a href="${escHtml(i.openURL)}" target="_blank" rel="noopener">${escHtml(i.openLabel)}</a>` : '')
     + (/^https:/.test(i.link || '') ? `<a href="${escHtml(i.link)}" target="_blank" rel="noopener">Help page</a>` : '')
@@ -1123,10 +1124,23 @@ function showNASUpdateDialog(label, nasId, url) {
   }
   $('updatedialog').style.display = 'flex';
 }
-// A light with no web page: open its entry in the explanation list instead.
-function showIssue(key) {
-  const el = [...document.querySelectorAll('#issues details')].find(d => d.dataset.key === key);
-  if (el) { el.open = true; el.scrollIntoView({ block: 'nearest' }); }
+// Why a light isn't green, worded by the server, with a button for its own page.
+let issueInfo = {};
+function showIssueDialog(key, label, url, id, noEmbed) {
+  const issue = issueInfo[key];
+  if (!issue) return;
+  $('updatedialogtitle').textContent = issue.title;
+  $('updatedialogtext').textContent = issue.detail;
+  $('updatedialogtext').hidden = false;
+  const button = (el, text, action) => {
+    el.hidden = !text;
+    el.textContent = text;
+    el.onclick = () => { closeUpdateDialog(); action(); };
+  };
+  button($('updatedialog-run'), issue.runPath ? issue.runLabel : '', () => act('POST', issue.runPath));
+  button($('updatedialog-single'), /^https:/.test(issue.link || '') ? 'Help page' : '', () => window.open(issue.link, '_blank'));
+  button($('updatedialog-open'), url ? 'Open ' + label : '', () => openEmbed(url, label, id, noEmbed));
+  $('updatedialog').style.display = 'flex';
 }
 // Package Center updates: informational. Never offers the DSM upgrade buttons.
 let nasPackageInfo = {};
