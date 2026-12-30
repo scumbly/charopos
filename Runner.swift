@@ -2594,6 +2594,17 @@ final class Runner: ObservableObject {
         }
     }
 
+    /// Why a `pihole -up` run failed, or nil if it succeeded. The exit code alone isn't
+    /// enough: pihole -up can exit 0 after "Unable to complete update" (seen when apt's
+    /// cache refresh failed), so success also requires one of its closing messages.
+    /// Individual [✗] lines are ignored — the updater can recover from those.
+    nonisolated static func piholeUpdateFailure(status: Int32, output: String) -> String? {
+        if status != 0 { return "ssh exit \(status)" }
+        if output.contains("Unable to complete update") { return "pihole -up reported it was unable to complete the update" }
+        if output.contains("Update complete!") || output.contains("Everything is up to date!") { return nil }
+        return "pihole -up ended without confirming completion"
+    }
+
     /// Runs `sudo pihole -up` on the PiHole host over SSH (key auth + NOPASSWD
     /// sudo). Output is captured to a timestamped UpdatePiHole_*.log (visible in
     /// the Latest log tab). PiHole has no update API, so this is the only path.
@@ -2627,18 +2638,23 @@ final class Runner: ObservableObject {
             p.standardOutput = fh ?? FileHandle.nullDevice
             p.standardError  = fh ?? FileHandle.nullDevice
             // pihole -up downloads core/web/FTL and restarts FTL; allow up to 10 min.
-            _ = Runner.timedRun(p, timeout: 600)
-            let status = p.terminationStatus
+            let launched = Runner.timedRun(p, timeout: 600)
+            // terminationStatus raises if the process never launched
+            let status = launched ? p.terminationStatus : -1
             try? fh?.close()
+            let output = (try? Data(contentsOf: URL(fileURLWithPath: logFile)))
+                .map { String(decoding: $0, as: UTF8.self) } ?? ""
+            let failure = Runner.piholeUpdateFailure(status: status, output: output)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if status == 0 {
+                if failure == nil {
                     AppLog.shared.write("PiHole update: completed (full output in the Updater log tab)")
                     self.piholeUpdateAvailable = false   // clear the light; next version poll re-confirms
                 } else {
-                    AppLog.shared.write("PiHole update: FAILED (ssh exit \(status)) — see the Updater log tab")
+                    let reason = failure ?? "unknown"
+                    AppLog.shared.write("PiHole update: FAILED (\(reason)) — see the Updater log tab")
                     self.sendProwlNotification(event: "PiHole Update Failed",
-                        description: "pihole -up exited \(status). The update may be incomplete — see the Updater log tab (common causes: SSH key/sudo not set up, or apt package cache error on the PiHole).")
+                        description: "\(reason). The update may be incomplete — see the Updater log tab (common causes: SSH key/sudo not set up, or apt package cache error on the PiHole).")
                 }
                 self.piholeSID = nil   // FTL restarted during the update; force re-auth next poll
             }
