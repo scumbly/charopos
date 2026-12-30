@@ -524,6 +524,8 @@ final class Runner: ObservableObject {
         for id in disabledServices {
             serviceHealth.removeValue(forKey: id)
             serviceWarnings.removeValue(forKey: id)
+            serviceDownCauses.removeValue(forKey: id)
+            serviceWarnCauses.removeValue(forKey: id)
             arrUpdatesAvailable.remove(id)
             svcDownPending.removeAll { $0 == id }
             svcDownAlerted.remove(id)
@@ -562,7 +564,11 @@ final class Runner: ObservableObject {
     @Published var certMismatchHosts: Set<String> = []
     /// Why each non-green NAS unit / volume is that way, keyed by id. Written by
     /// the same polls that set the light, so the two can't disagree.
-    @Published var storageCauses: [String: StorageCause] = [:]
+    @Published var storageCauses: [String: LightCause] = [:]
+    /// The same for services. Down and warning are found by separate polls, so
+    /// they are kept apart; `serviceCause(for:)` picks the one the light shows.
+    @Published var serviceDownCauses: [String: LightCause] = [:]
+    @Published var serviceWarnCauses: [String: LightCause] = [:]
 
     /// Last-seen BSD device identifier per local volume id (e.g. "disk10s1"),
     /// captured while the volume is mounted and persisted across unmount and
@@ -2062,7 +2068,7 @@ final class Runner: ObservableObject {
                 let reason = mounted ? "mounted (no reachability check)" : "not mounted"
                 if state != nasHealth[id] { AppLog.shared.write("NAS \(label): \(reason)") }
                 nasHealth[id] = state
-                setCause(StorageCause(key: "no-url-\(mounted)", what: "no valid Health URL",
+                setCause(LightCause(key: "no-url-\(mounted)", what: "no valid Health URL",
                                       fix: "Charopos has no address to check. Set the unit's Health URL (usually https://<nas>:5001) in Settings → Storage."), for: id)
                 handleNASHealthUpdate(id: id, label: label, state: state)
                 continue
@@ -2073,13 +2079,13 @@ final class Runner: ObservableObject {
                 // certificate when this request was actually cancelled.
                 let certRefused = (error as? URLError)?.code == .cancelled
                     && (Self.pinKey(forURL: nas.checkURL).map { CertPinStore.shared.mismatchedHosts.contains($0) } ?? false)
-                let failure = StorageCause.unreachable(error, host: url.host ?? nas.checkURL,
+                let failure = LightCause.unreachable(error, host: url.host ?? nas.checkURL,
                                                        certRefused: certRefused, mounted: mounted)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     let state: String
                     let reason: String
-                    var cause: StorageCause? = nil
+                    var cause: LightCause? = nil
                     switch (reachable, mounted) {
                     case (true,  true):
                         self.nasMountedUnreachableCount[id] = 0
@@ -2091,7 +2097,7 @@ final class Runner: ObservableObject {
                     case (true,  false):
                         self.nasMountedUnreachableCount[id] = 0
                         state = "orange"; reason = "reachable but not mounted"
-                        cause = StorageCause(key: "unmounted", what: "online, but not mounted",
+                        cause = LightCause(key: "unmounted", what: "online, but not mounted",
                                              fix: "The unit is up but its share isn't mounted at the expected Mount Point. Run NAS Refresh to mount it. If that doesn't help, check its Mount Source and Mount Point in Settings → Storage.",
                                              action: .mount)
                     default: // mounted but not reachable — the volume is fine; the DSM web
@@ -2134,51 +2140,86 @@ final class Runner: ObservableObject {
     }
 
     /// Gated on a change so a standing fault doesn't republish every poll.
-    private func setCause(_ cause: StorageCause?, for id: String) {
+    private func setCause(_ cause: LightCause?, for id: String) {
         if storageCauses[id] != cause { storageCauses[id] = cause }
     }
 
     /// Why a NAS light isn't green, or nil when it is.
-    func nasCause(for id: String) -> StorageCause? {
+    func nasCause(for id: String) -> LightCause? {
         if nasAlertState[id] == "crashed" {
-            return StorageCause(key: "crashed", what: "DSM reports a crashed volume or system fault",
+            return LightCause(key: "crashed", what: "DSM reports a crashed volume or system fault",
                                 fix: "Open DSM and check Storage Manager now. Make sure your backups are current before repairing anything.")
         }
         let state = nasHealth[id]
         if state == "green" { return nil }
-        return storageCauses[id] ?? StorageCause(key: "pending", what: "waiting for the first status check",
+        return storageCauses[id] ?? LightCause(key: "pending", what: "waiting for the first status check",
                                                  fix: "Charopos hasn't had a clear answer from this unit yet. This should resolve within about a minute.")
     }
 
-    func volumeCause(for id: String) -> StorageCause? {
+    func volumeCause(for id: String) -> LightCause? {
         volumeHealth[id] == "orange" ? storageCauses[id] : nil
     }
 
-    /// Everything wrong with storage right now, one entry per distinct cause.
-    /// All three surfaces show this list; the wording lives only here.
-    var storageIssues: [StorageIssue] {
-        struct Hit { let label: String; let cause: StorageCause; let isNAS: Bool; let red: Bool }
-        let hits = nasUnits.compactMap { n in
-            nasCause(for: n.id).map { Hit(label: n.label, cause: $0, isNAS: true, red: nasHealthState(for: n.id) == "red") }
-        } + localVolumes.compactMap { v in
-            volumeCause(for: v.id).map { Hit(label: v.label, cause: $0, isNAS: false, red: false) }
+    /// Why a service light isn't green, or nil when it is (or isn't checked yet).
+    func serviceCause(for id: String) -> LightCause? {
+        guard let ok = serviceHealth[id] else { return nil }
+        if !ok {
+            return serviceDownCauses[id] ?? LightCause(key: "down", what: "not responding",
+                                                       fix: "The last status check failed.")
+        }
+        guard serviceWarnings[id] == true else { return nil }
+        return serviceWarnCauses[id] ?? LightCause(key: "warn-\(id)", what: "reports a problem",
+                                                   fix: "Open it to see what it is warning about.")
+    }
+
+    /// Everything that isn't green right now, one entry per distinct cause, red
+    /// first. All three surfaces show this list; the wording lives only here.
+    var lightIssues: [LightIssue] {
+        enum Kind { case service, nas, volume }
+        struct Hit { let id, label: String; let cause: LightCause; let kind: Kind; let red: Bool; let url: String }
+        let svc = enabledServices.compactMap { s in
+            serviceCause(for: s.id).map { Hit(id: s.id, label: s.label, cause: $0, kind: .service,
+                                              red: serviceHealth[s.id] == false, url: s.openURL ?? s.url ?? "") }
+        }
+        let nas = nasUnits.compactMap { n in
+            nasCause(for: n.id).map { Hit(id: n.id, label: n.label, cause: $0, kind: .nas,
+                                          red: nasHealthState(for: n.id) == "red", url: n.openURL) }
+        }
+        let vol = localVolumes.compactMap { v in
+            volumeCause(for: v.id).map { Hit(id: v.id, label: v.label, cause: $0, kind: .volume, red: false, url: "") }
         }
         var order: [String] = []
         var groups: [String: [Hit]] = [:]
-        for h in hits where h.cause.key != "pending" {
+        for h in svc + nas + vol where h.cause.key != "pending" {
             if groups[h.cause.key] == nil { order.append(h.cause.key) }
             groups[h.cause.key, default: []].append(h)
         }
-        let issues = order.map { key -> StorageIssue in
+        let issues = order.map { key -> LightIssue in
             let g = groups[key]!, cause = g[0].cause
-            let allNAS = g.count > 1 && g.count == nasUnits.count && g.allSatisfy(\.isNAS)
+            let allNAS = g.count > 1 && g.count == nasUnits.count && g.allSatisfy { $0.kind == .nas }
             let who = allNAS ? "All \(g.count) NAS units" : g.map(\.label).joined(separator: ", ")
             let targets = g.filter { !$0.cause.target.isEmpty }.map { "\($0.label): \($0.cause.target)" }
-            return StorageIssue(id: key, title: "\(who): \(cause.what)",
-                                detail: cause.fix + (targets.isEmpty ? "" : "\n\nChecked:\n" + targets.joined(separator: "\n")),
-                                severe: g.contains(where: \.red), action: cause.action)
+            let single = g.count == 1 && !g[0].url.isEmpty
+            return LightIssue(id: key, title: "\(who): \(cause.what)",
+                              detail: cause.fix + (targets.isEmpty ? "" : "\n\nChecked:\n" + targets.joined(separator: "\n")),
+                              severe: g.contains(where: \.red), action: cause.action, link: cause.link,
+                              openLabel: single ? "Open \(g[0].label)" : "", openURL: single ? g[0].url : "",
+                              members: g.map(\.id))
         }
         return issues.filter(\.severe) + issues.filter { !$0.severe }
+    }
+
+    /// Carry out an issue's suggested action (server app only; the web and Remote
+    /// use the action's run route instead).
+    func perform(_ issue: LightIssue) {
+        switch issue.action {
+        case .none: break
+        case .mount: if let item = Self.items.first(where: { $0.id == "mount" }) { run(item) }
+        // The route is a toggle; the dialog may have sat open since it was true.
+        case .resumeDownloads: if downloadsPaused { toggleDownloadsPaused() }
+        case .relaunch:
+            for id in issue.members { restartService(id, label: services.first { $0.id == id }?.label ?? id) }
+        }
     }
 
     /// The display state for a NAS light, overlaying DSM status onto the base state.
@@ -2382,7 +2423,9 @@ final class Runner: ObservableObject {
     private func flushServiceDownDigest() {
         svcDownDigestTimer = nil
         guard !svcDownPending.isEmpty else { return }
-        let labels = svcDownPending.compactMap { id in services.first(where: { $0.id == id })?.label ?? id }
+        let labels = svcDownPending.map { id in
+            (services.first(where: { $0.id == id })?.label ?? id) + (serviceDownCauses[id].map { " (\($0.what))" } ?? "")
+        }
         svcDownPending = []
         let joined = labels.joined(separator: ", ")
         let verb   = labels.count == 1 ? "has" : "have"
@@ -2468,6 +2511,24 @@ final class Runner: ObservableObject {
 
     // MARK: SABnzbd queue
 
+    private func setWarnCause(_ cause: LightCause?, for id: String) {
+        if serviceWarnCauses[id] != cause { serviceWarnCauses[id] = cause }
+    }
+
+    /// The queue call only counts warnings; this gets what they say. Newest first.
+    private func fetchSABWarnings(base: String, paused: Bool, count: Int) {
+        guard let url = URL(string: "\(base)/api?mode=warnings&output=json&apikey=\(sabAPIKey)") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let messages = LightCause.sabWarningTexts(json?["warnings"])
+            DispatchQueue.main.async {
+                // A later queue poll may have cleared the warning meanwhile.
+                guard let self, self.serviceWarnings["sab"] == true else { return }
+                self.setWarnCause(.sabnzbd(paused: paused, warningCount: count, messages: messages), for: "sab")
+            }
+        }.resume()
+    }
+
     private func pollSABnzbd() {
         guard isEnabled("sab"), !sabAPIKey.isEmpty, let base = serviceBase("sab"),
               let url = URL(string: "\(base)/api?mode=queue&output=json&apikey=\(sabAPIKey)")
@@ -2502,6 +2563,15 @@ final class Runner: ObservableObject {
                     } else {
                         AppLog.shared.write("Warning: SABnzbd warning cleared")
                     }
+                }
+                if haveWarnings > 0 {
+                    // Say *something* at once; the texts need a second request.
+                    if self.serviceWarnCauses["sab"] == nil {
+                        self.setWarnCause(.sabnzbd(paused: paused, warningCount: haveWarnings, messages: []), for: "sab")
+                    }
+                    self.fetchSABWarnings(base: base, paused: paused, count: haveWarnings)
+                } else {
+                    self.setWarnCause(.sabnzbd(paused: paused, warningCount: 0, messages: []), for: "sab")
                 }
                 self.sabPaused      = paused
                 self.sabQueueCount  = count > 0 ? count : nil
@@ -2539,23 +2609,15 @@ final class Runner: ObservableObject {
                       let data,
                       let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
                 else { return }
-                let hasIssue = items.contains {
-                    let t = $0["type"] as? String ?? ""
-                    guard t == "warning" || t == "error" else { return false }
-                    // Ignore the "update available" health warning (source "UpdateCheck") —
-                    // that's already shown by the blue update pill, so it shouldn't also
-                    // turn the dot orange and risk masking a real issue.
-                    let src = $0["source"] as? String ?? ""
-                    let msg = ($0["message"] as? String ?? "").lowercased()
-                    if src == "UpdateCheck" || msg.contains("update is available") { return false }
-                    return true
-                }
+                let cause = LightCause.arrHealth(items)
+                let hasIssue = cause != nil
                 DispatchQueue.main.async {
                     if hasIssue != (self.serviceWarnings[id] ?? false) {
                         let label = self.services.first(where: { $0.id == id })?.label ?? id
-                        AppLog.shared.write("Warning: \(label) \(hasIssue ? "entered warning state" : "warning cleared")")
+                        AppLog.shared.write("Warning: \(label) \(cause.map { "entered warning state — \($0.what)" } ?? "warning cleared")")
                     }
                     self.serviceWarnings[id] = hasIssue
+                    self.setWarnCause(cause, for: id)
                 }
             }.resume()
         }
@@ -3087,7 +3149,7 @@ final class Runner: ObservableObject {
                             AppLog.shared.write("Volume \(label): disk attributes unavailable")
                         }
                         self?.volumeHealth[id] = "orange"
-                        self?.setCause(StorageCause(key: "attrs", what: "can't read disk information",
+                        self?.setCause(LightCause(key: "attrs", what: "can't read disk information",
                                                     fix: "The volume is mounted but macOS couldn't report its size. Try unmounting and remounting it. If it keeps happening, run First Aid in Disk Utility."), for: id)
                     }
                     return
@@ -3110,7 +3172,7 @@ final class Runner: ObservableObject {
                     }
                     self?.volumeHealth[id] = newState
                     self?.setCause(newState == "orange"
-                        ? StorageCause(key: "full-\(id)", what: "\(Int(pct))% full",
+                        ? LightCause(key: "full-\(id)", what: "\(Int(pct))% full",
                                        fix: "It is above the \(Int(threshold))% warning level. Free some space, raise the level in Settings → Notifications → Storage, or turn on Suppress space alerts for this volume in Settings → Storage.")
                         : nil, for: id)
                 }
@@ -3511,6 +3573,11 @@ final class Runner: ObservableObject {
                 let id = service.id
                 healthSession.dataTask(with: url) { _, response, error in
                     let ok = (error == nil && response != nil)
+                    // As for the NAS units: a pin refusal arrives as a cancellation.
+                    let certRefused = (error as? URLError)?.code == .cancelled
+                        && (Self.pinKey(forURL: urlString).map { CertPinStore.shared.mismatchedHosts.contains($0) } ?? false)
+                    let cause = LightCause.serviceDown(error, host: url.host ?? urlString, port: url.port, certRefused: certRefused,
+                                                       canRelaunch: !["pihole", "cloudkey"].contains(id))
                     DispatchQueue.main.async {
                         let svcLabel = self.services.first(where: { $0.id == id })?.label ?? id
                         if ok {
@@ -3518,6 +3585,7 @@ final class Runner: ObservableObject {
                                 AppLog.shared.write("Service \(svcLabel): recovered")
                             }
                             self.serviceHealth[id] = true
+                            if self.serviceDownCauses[id] != nil { self.serviceDownCauses[id] = nil }
                             self.serviceFailCount[id] = 0
                             self.svcDownSince.removeValue(forKey: id)
                             self.svcDownAlerted.remove(id)
@@ -3527,8 +3595,9 @@ final class Runner: ObservableObject {
                             self.serviceFailCount[id] = n
                             if n >= 2 {
                                 if self.serviceHealth[id] != false {
-                                    AppLog.shared.write("Service \(svcLabel): unreachable")
+                                    AppLog.shared.write("Service \(svcLabel): unreachable — \(cause.what)")
                                 }
+                                if self.serviceDownCauses[id] != cause { self.serviceDownCauses[id] = cause }
                                 self.serviceHealth[id] = false
                                 if self.svcDownSince[id] == nil { self.svcDownSince[id] = Date() }
                                 if self.alertServiceDown,
@@ -3610,6 +3679,7 @@ final class Runner: ObservableObject {
                     AppLog.shared.write("Warning: PiHole \(disabled ? "disabled" : "re-enabled")")
                 }
                 self.serviceWarnings["pihole"] = disabled
+                self.setWarnCause(disabled ? .piholeDisabled(onTimer: json?["timer"] is NSNumber) : nil, for: "pihole")
             }
             self.piholeGET("info/version", sid: sid) { [weak self] json in
                 guard let self, let version = json?["version"] as? [String: Any] else { return }
@@ -3709,6 +3779,8 @@ final class Runner: ObservableObject {
             freeifaddrs(ifaddrList)
         }
         serviceHealth["tailscale"] = ok
+        let cause = ok ? nil : LightCause.tailscaleDown
+        if serviceDownCauses["tailscale"] != cause { serviceDownCauses["tailscale"] = cause }
     }
 
     private func checkProcess(_ pgrepArgs: [String], _ set: @escaping (Bool) -> Void) {
@@ -3998,6 +4070,7 @@ final class Runner: ObservableObject {
         nasHealth     = [:]
         nasAlertState = [:]
         volumeHealth  = [:]
+        serviceDownCauses = [:]; serviceWarnCauses = [:]
         certMismatchHosts = []
         storageCauses = [:]
         // Health/queue/NAS/volume state restores on the next 2s/10s pollAll, but the
@@ -4014,6 +4087,7 @@ final class Runner: ObservableObject {
         // during preview (their ids wouldn't be in the mock dictionaries).
         serviceHealth = Dictionary(services.map { ($0.id, true) }, uniquingKeysWith: { a, _ in a })
         serviceWarnings = [:]
+        serviceDownCauses = [:]; serviceWarnCauses = [:]
         sabQueueCount = nil; sonarrQueueCount = nil; radarrQueueCount = nil; lidarrQueueCount = nil
         plexStreamCount = nil
         sabUpdateAvailable = false; cloudKeyUpdateAvailable = false
@@ -4035,6 +4109,12 @@ final class Runner: ObservableObject {
         case 0:  // Degraded — exercises the whole grid at once
             serviceHealth["prowlarr"] = false                   // red (unreachable)
             serviceWarnings = ["lidarr": true, "radarr": true]  // orange warnings
+            serviceDownCauses["prowlarr"] = .serviceDown(URLError(.cannotConnectToHost), host: "127.0.0.1", port: 9696,
+                                                         certRefused: false, canRelaunch: true)
+            for id in ["lidarr", "radarr"] {
+                serviceWarnCauses[id] = .arrHealth([["type": "warning", "source": "IndexerStatusCheck",
+                                                     "message": "Indexers unavailable due to failures: Example Indexer"]])
+            }
             arrUpdatesAvailable = ["sonarr", "radarr"]          // sonarr: update only (blue); radarr: update + warning (blue + orange dot)
             sabQueueCount = 3                                   // queue badge
             plexStreamCount = 2                                 // streaming spinner
@@ -4048,6 +4128,7 @@ final class Runner: ObservableObject {
             if let v = firstVol { volumeHealth[v] = "orange" }  // volume near-full
         case 1:  // Attention — warnings only, nothing down
             serviceWarnings = ["pihole": true]                  // PiHole disabled (orange)
+            serviceWarnCauses["pihole"] = .piholeDisabled(onTimer: false)
             if let n = nid(1) {
                 nasHealth[n] = "orange"
                 storageCauses[n] = .unreachable(URLError(.timedOut), host: "nas.example", certRefused: false, mounted: true)
@@ -4329,7 +4410,8 @@ final class Runner: ObservableObject {
         let svcPayload: [[String: Any]] = enabledServices.map { s in
             var d: [String: Any] = ["id": s.id, "label": s.label,
                                     "ok": serviceHealth[s.id] ?? false,
-                                    "warn": serviceWarnings[s.id] ?? false]
+                                    "warn": serviceWarnings[s.id] ?? false,
+                                    "issue": serviceCause(for: s.id)?.what ?? ""]
             // Remote clients get openURL (Tailscale hostnames etc.);
             // only fall back to url if there's no dedicated openURL.
             if let link = s.openURL ?? s.url { d["url"] = link }
@@ -4374,8 +4456,11 @@ final class Runner: ObservableObject {
                 "anyScriptRunning": anyScriptRunning,
                 "services": svcPayload,
                 "nasUnits": nasData + volData,
-                "issues": storageIssues.map { ["id": $0.id, "title": $0.title, "detail": $0.detail,
-                                               "severe": $0.severe, "action": $0.action.rawValue] as [String: Any] },
+                "issues": lightIssues.map { ["id": $0.id, "title": $0.title, "detail": $0.detail,
+                                               "severe": $0.severe, "link": $0.link,
+                                               "openLabel": $0.openLabel, "openURL": $0.openURL,
+                                               "runPath": $0.action.runPath,
+                                               "runLabel": $0.action.runPath.isEmpty ? "" : $0.action.label] as [String: Any] },
                 "version": appVersion,
                 "osUpdate": pendingOSUpdates,
                 // New-service log tabs the remote/web dropdowns should surface

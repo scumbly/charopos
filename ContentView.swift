@@ -125,7 +125,7 @@ struct ContentView: View {
     @State private var logFilter = ""
     @State private var tokenCopied = false
     @State private var hoveredLightId: String? = nil
-    @State private var shownIssue: StorageIssue? = nil
+    @State private var shownIssue: LightIssue? = nil
     /// Respect the system Reduce Motion setting (streaming arc renders static).
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -485,7 +485,9 @@ struct ContentView: View {
                                 : runner.serviceHealth[service.id] != true ? "down"
                                 : runner.serviceWarnings[service.id] == true ? "warning"
                                 : "running"
+                            let cause = runner.serviceCause(for: service.id)
                             let a11y = "\(service.label), \(statusWord)"
+                                + (cause.map { ", \($0.what)" } ?? "")
                                 + (hasUpdate ? ", update available" : "")
                                 + (b > 0 ? ", \(b) queued" : "")
                                 + (isStreaming ? ", streaming" : "")
@@ -493,9 +495,11 @@ struct ContentView: View {
                             // Space/Return) and announced as a control by VoiceOver.
                             let pill = Button {
                                 if runner.serviceHealth[service.id] == false {
-                                    confirmAction = ConfirmAction(id: service.id, label: service.label, kind: .service, url: actionURL)
+                                    showIssue(cause)
                                 } else if hasUpdate && isAction {
                                     pendingUpdate = UpdateAction(id: service.id, label: service.label, url: actionURL, scriptItem: nil, nasId: nil)
+                                } else if cause != nil {
+                                    showIssue(cause)
                                 } else if let url = pillURL {
                                     NSWorkspace.shared.open(url)
                                 }
@@ -507,7 +511,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .onHover { hoveredLightId = $0 ? service.id : nil }
-                            .help(tipURL)
+                            .help(cause.map { "\($0.what)\n\n\($0.fix)" } ?? tipURL)
                             .contextMenu {
                                 serviceContextMenu(id: service.id, label: service.label,
                                                    url: pillURL, tipURL: tipURL,
@@ -524,6 +528,9 @@ struct ContentView: View {
                             }
                         }
                     }
+                    // Fixed columns centre themselves in spare width; pin them left so the
+                    // dots line up with the drives below (same width as the hairline).
+                    .frame(width: 286, alignment: .leading)
                       }
                     }
 
@@ -561,7 +568,7 @@ struct ContentView: View {
                                    let item = Runner.items.first(where: { $0.id == "dsm-update" }) {
                                     pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id)
                                 } else if nasState == "orange", let cause {
-                                    shownIssue = runner.storageIssues.first { $0.id == cause.key }
+                                    showIssue(cause)
                                 } else if let url = nasURL {
                                     NSWorkspace.shared.open(url)
                                 }
@@ -680,7 +687,7 @@ struct ContentView: View {
                 .frame(maxHeight: .infinity)
 
                 // Bottom-right: log tabs + filter + scroll
-                let issues = runner.storageIssues
+                let issues = runner.lightIssues
                 VStack(alignment: .leading, spacing: 4) {
                     if !issues.isEmpty { issueBanner(issues) }
                     // Dropdown log selector (like the web). The "Latest" entry names the
@@ -717,7 +724,7 @@ struct ContentView: View {
                         }
                         // The window is pinned to a fixed size, so the banner takes
                         // its height (plus the stack spacing) from the log.
-                        .frame(height: issues.isEmpty ? 204 : 204 - Self.issueRowHeight * CGFloat(min(issues.count, 3)) - 4)
+                        .frame(height: issues.isEmpty ? 204 : 204 - Self.issueBannerHeight(issues.count) - 4)
                         .background(Color(nsColor: .textBackgroundColor))
                         .cornerRadius(6)
                         .onAppear { proxy.scrollTo("logText", anchor: .bottom) }
@@ -734,9 +741,19 @@ struct ContentView: View {
 
     private static let issueRowHeight: CGFloat = 24
 
-    /// Says in words why a storage light isn't green. Each line opens the full
-    /// explanation. Capped at three rows, with a scroll for the rare rest.
-    private func issueBanner(_ issues: [StorageIssue]) -> some View {
+    /// Open the explanation for the issue a light belongs to.
+    private func showIssue(_ cause: LightCause?) {
+        shownIssue = runner.lightIssues.first { $0.id == cause?.key }
+    }
+
+    /// Three rows, or three and a half when there are more: the cut-off row shows
+    /// that the list scrolls.
+    private static func issueBannerHeight(_ count: Int) -> CGFloat {
+        issueRowHeight * (count > 3 ? 3.5 : CGFloat(count))
+    }
+
+    /// Says in words why a light isn't green. Each line opens the full explanation.
+    private func issueBanner(_ issues: [LightIssue]) -> some View {
         ScrollView {
             VStack(spacing: 0) {
                 ForEach(issues) { issue in
@@ -759,15 +776,21 @@ struct ContentView: View {
                 }
             }
         }
-        .frame(height: Self.issueRowHeight * CGFloat(min(issues.count, 3)))
+        .frame(height: Self.issueBannerHeight(issues.count))
         .background(Color.orange.opacity(0.12))
         .cornerRadius(6)
         .alert(shownIssue?.title ?? "", isPresented: Binding(
             get: { shownIssue != nil },
             set: { if !$0 { shownIssue = nil } }
         ), presenting: shownIssue) { issue in
-            if issue.action == .mount, let item = Runner.items.first(where: { $0.id == "mount" }) {
-                Button("Run NAS Refresh") { runner.run(item) }
+            if issue.action != .none {
+                Button(issue.action.label) { runner.perform(issue) }
+            }
+            if let url = URL(string: issue.openURL), !issue.openURL.isEmpty {
+                Button(issue.openLabel) { NSWorkspace.shared.open(url) }
+            }
+            if let url = URL(string: issue.link), !issue.link.isEmpty {
+                Button("Help Page") { NSWorkspace.shared.open(url) }
             }
             Button("OK", role: .cancel) {}
         } message: { issue in

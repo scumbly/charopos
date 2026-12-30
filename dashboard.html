@@ -42,11 +42,13 @@
   header img { width: 76px; height: 76px; border-radius: 16px; }
   header h1 { font-size: 22px; margin: 0; }
   #ver { font-size: 11px; color: var(--sub); margin-top: 1px; }
-  /* Storage problems, in words. Outside #advanced-section so it shows collapsed too. */
+  /* Why any light isn't green, in words. Outside #advanced-section so it shows collapsed too. */
   #issues { background: var(--card); border-left: 3px solid var(--orange); border-radius: 8px;
     margin: 10px 0; padding: 4px 12px; font-size: 14px; }
   #issues summary { cursor: pointer; padding: 6px 0; }
   #issues .severe summary { color: var(--red); }
+  #issues button, #issues a { display: inline-block; margin: 0 14px 10px 0; padding: 0; border: 0; background: none;
+    color: var(--blue); font: inherit; text-decoration: none; cursor: pointer; }
   #issues p { margin: 0 0 8px; color: var(--sub); white-space: pre-line; overflow-wrap: anywhere; }
   body.embed-mode #issues { display: none; }
   #osupdate { font-size: 11px; color: var(--blue); margin-top: 1px; }
@@ -853,8 +855,9 @@ function render(s) {
                   : sv.update    ? "update"
                   : queued       ? "queued"
                   : "ok";
-    const tip   = sv.url ? ` title="${escHtml(sv.url)}"` : "";
-    const aria  = ` aria-label="${escHtml(sv.label)}, ${svcStatusWord(sv)}"`;
+    const tipText = sv.issue || sv.url;
+    const tip   = tipText ? ` title="${escHtml(tipText)}"` : "";
+    const aria  = ` aria-label="${escHtml(sv.label)}, ${svcStatusWord(sv)}${sv.issue ? ', ' + escHtml(sv.issue) : ''}"`;
     const hasBadge  = queued && !sv.warn;
     const badgeHtml = hasBadge ? `<span class="badge">${sv.badge}</span>` : "";
     // data-badge="1", not a bare attribute: outerHTML serializes bare attributes
@@ -913,7 +916,11 @@ function render(s) {
 
   // Rebuilt only when the wording changes, so an opened explanation stays open.
   const issuesHTML = (s.issues || []).map(i =>
-    `<details class="${i.severe ? 'severe' : ''}"><summary>${escHtml(i.title)}</summary><p>${escHtml(i.detail)}</p></details>`).join("");
+    `<details class="${i.severe ? 'severe' : ''}"><summary>${escHtml(i.title)}</summary><p>${escHtml(i.detail)}</p>`
+    + (i.runPath ? `<button onclick="act('POST','${escArg(i.runPath)}')">${escHtml(i.runLabel)}</button>` : '')
+    + (/^https?:/.test(i.openURL || '') ? `<a href="${escHtml(i.openURL)}" target="_blank" rel="noopener">${escHtml(i.openLabel)}</a>` : '')
+    + (/^https:/.test(i.link || '') ? `<a href="${escHtml(i.link)}" target="_blank" rel="noopener">Help page</a>` : '')
+    + `</details>`).join("");
   if ($("issues").dataset.html !== issuesHTML) {
     $("issues").innerHTML = issuesHTML;
     $("issues").dataset.html = issuesHTML;

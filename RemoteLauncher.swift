@@ -20,6 +20,7 @@ struct RemoteService: Identifiable, Equatable {
     let label: String
     let ok: Bool
     let warn: Bool
+    var issue: String = ""   // why it isn't green ("" when it is, or on older servers)
     let url: String?
     let badge: Int?
     let update: Bool
@@ -36,13 +37,17 @@ struct RemoteNASUnit: Identifiable, Equatable {
     var issue: String = ""        // why it isn't green ("" when it is, or on older servers)
 }
 
-/// One storage problem, worded by the server.
+/// One line of the "what's wrong" banner, worded by the server.
 struct RemoteIssue: Identifiable, Equatable {
     let id: String
     let title: String
     let detail: String
     let severe: Bool
-    let canMount: Bool
+    let link: String
+    let openLabel: String
+    let openURL: String
+    let runLabel: String
+    let runPath: String
 }
 
 @MainActor
@@ -190,6 +195,7 @@ final class RemoteModel: ObservableObject {
                     return RemoteService(id: id, label: label,
                                          ok: d["ok"] as? Bool ?? false,
                                          warn: d["warn"] as? Bool ?? false,
+                                         issue: d["issue"] as? String ?? "",
                                          url: d["url"] as? String,
                                          badge: d["badge"] as? Int,
                                          update: d["update"] as? Bool ?? false,
@@ -209,7 +215,11 @@ final class RemoteModel: ObservableObject {
                     guard let id = d["id"] as? String, let title = d["title"] as? String else { return nil }
                     return RemoteIssue(id: id, title: title, detail: d["detail"] as? String ?? "",
                                        severe: d["severe"] as? Bool ?? false,
-                                       canMount: d["action"] as? String == "mount")
+                                       link: d["link"] as? String ?? "",
+                                       openLabel: d["openLabel"] as? String ?? "",
+                                       openURL: d["openURL"] as? String ?? "",
+                                       runLabel: d["runLabel"] as? String ?? "",
+                                       runPath: d["runPath"] as? String ?? "")
                 }
                 self.serverVersion = json["version"] as? String ?? ""
                 self.osUpdate = json["osUpdate"] as? Bool ?? false
@@ -549,7 +559,9 @@ struct RemoteContentView: View {
                                         : !service.ok ? "down"
                                         : service.warn ? "warning"
                                         : "running"
+                                    let issueText = lightsConnected ? service.issue : ""
                                     let a11y = "\(service.label), \(statusWord)"
+                                        + (issueText.isEmpty ? "" : ", \(issueText)")
                                         + (hasUpdate ? ", update available" : "")
                                         + (b > 0 ? ", \(b) queued" : "")
                                         + (isStreaming ? ", streaming" : "")
@@ -633,7 +645,7 @@ struct RemoteContentView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .onHover { hoveredLightId = $0 ? service.id : nil }
-                                    .help(service.url ?? "")
+                                    .help(issueText.isEmpty ? service.url ?? "" : issueText)
                                     .contextMenu {
                                         if let url = svcURL {
                                             Button("Open \(service.label)") { NSWorkspace.shared.open(url) }
@@ -649,6 +661,9 @@ struct RemoteContentView: View {
                                     if let url = svcURL { pill.draggable(url) } else { pill }
                                 }
                             }
+                            // Fixed columns centre themselves in spare width; pin them left so the
+                            // dots line up with the drives below (same width as the hairline).
+                            .frame(width: 286, alignment: .leading)
                           }
                         }
 
@@ -838,7 +853,7 @@ struct RemoteContentView: View {
                                     .id("logText")
                             }
                             // Fixed-size window: the banner takes its height from the log.
-                            .frame(height: model.issues.isEmpty ? 170 : 170 - Self.issueRowHeight * CGFloat(min(model.issues.count, 3)) - 4)
+                            .frame(height: model.issues.isEmpty ? 170 : 170 - Self.issueBannerHeight(model.issues.count) - 4)
                             .background(Color(nsColor: .textBackgroundColor))
                             .cornerRadius(6)
                             .onAppear { DispatchQueue.main.async { proxy.scrollTo("logText", anchor: .bottom) } }
@@ -946,7 +961,11 @@ struct RemoteContentView: View {
 
     private static let issueRowHeight: CGFloat = 24
 
-    /// Mirrors the server app's banner: why a storage light isn't green.
+    private static func issueBannerHeight(_ count: Int) -> CGFloat {
+        issueRowHeight * (count > 3 ? 3.5 : CGFloat(count))
+    }
+
+    /// Mirrors the server app's banner: why a light isn't green.
     private func issueBanner(_ issues: [RemoteIssue]) -> some View {
         ScrollView {
             VStack(spacing: 0) {
@@ -970,15 +989,21 @@ struct RemoteContentView: View {
                 }
             }
         }
-        .frame(height: Self.issueRowHeight * CGFloat(min(issues.count, 3)))
+        .frame(height: Self.issueBannerHeight(issues.count))
         .background(Color.orange.opacity(0.12))
         .cornerRadius(6)
         .alert(shownIssue?.title ?? "", isPresented: Binding(
             get: { shownIssue != nil },
             set: { if !$0 { shownIssue = nil } }
         ), presenting: shownIssue) { issue in
-            if issue.canMount {
-                Button("Run NAS Refresh") { model.send("/run/mount") }
+            if !issue.runPath.isEmpty {
+                Button(issue.runLabel) { model.send(issue.runPath) }
+            }
+            if let url = URL(string: issue.openURL), !issue.openURL.isEmpty {
+                Button(issue.openLabel) { NSWorkspace.shared.open(url) }
+            }
+            if let url = URL(string: issue.link), !issue.link.isEmpty {
+                Button("Help Page") { NSWorkspace.shared.open(url) }
             }
             Button("OK", role: .cancel) {}
         } message: { issue in

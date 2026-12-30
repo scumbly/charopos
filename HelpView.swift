@@ -39,7 +39,7 @@ enum HelpContent {
 
             **Color:**
             - **Green** — healthy / reachable.
-            - **Orange** — a warning (e.g. a service reports an issue, or a drive is above its disk-space threshold). For storage, a line above the log says what's wrong; click it for how to fix it.
+            - **Orange** — a warning (e.g. a service reports an issue, or a drive is above its disk-space threshold). A line above the log says what's wrong; click it, or the light itself, for how to fix it.
             - **Red** — down / unreachable.
             - **Grey** — idle or not yet checked (an unmounted local volume shows grey, not red — that's expected, not a fault).
 

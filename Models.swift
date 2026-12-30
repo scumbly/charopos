@@ -32,63 +32,193 @@ struct LocalVolume: Identifiable {
     var suppressSpaceAlert: Bool = false   // drives expected to stay full: no orange light / alert over threshold
 }
 
-/// Why one NAS unit or volume isn't green, in words a user can act on.
-/// `key` identifies the cause, so units failing for the same reason (one DNS
-/// outage takes out every NAS at once) collapse into a single line.
-struct StorageCause: Equatable {
-    enum Action: String { case none, mount }
+/// Why one light (service, NAS unit or volume) isn't green, in words a user can
+/// act on. `key` identifies the cause, so lights failing for the same reason (one
+/// DNS outage takes out every NAS at once) collapse into a single line.
+struct LightCause: Equatable {
+    /// `relaunch` is offered only in the server app; the others are run routes
+    /// (`runPath`) that the web and Remote can also trigger.
+    enum Action: String {
+        case none, mount, resumeDownloads, relaunch
+        var label: String {
+            switch self {
+            case .none: return ""
+            case .mount: return "Run NAS Refresh"
+            case .resumeDownloads: return "Resume Downloads"
+            case .relaunch: return "Relaunch"
+            }
+        }
+        var runPath: String {
+            switch self {
+            case .mount: return "/run/mount"
+            case .resumeDownloads: return "/run/pause-downloads"
+            case .none, .relaunch: return ""
+            }
+        }
+    }
     let key: String
     let what: String          // short: reads after "Music: "
     let fix: String           // what it means and what to do about it
     var target: String = ""   // host that was checked, when there is one
     var action: Action = .none
+    var link: String = ""     // the app's own help page for this problem
 
-    /// Turn a failed DSM health check into a cause. `mounted` only changes the
-    /// reassurance: a mounted share is still usable, only the check is failing.
-    static func unreachable(_ error: Error?, host: String, certRefused: Bool, mounted: Bool) -> StorageCause {
-        let code = (error as? URLError)?.code
-        let key, what, fix: String
-        if certRefused {
-            (key, what) = ("cert", "certificate refused")
-            fix = "It is presenting a different TLS certificate than the one Charopos remembers, so the connection was blocked. If you replaced the certificate, or DSM regenerated its own, accept it in Settings → Services → Certificates."
-        } else {
-            switch code {
-            case .cannotFindHost?, .dnsLookupFailed?:
-                if host.lowercased().hasSuffix(".ts.net") {
-                    (key, what) = ("dns-tailscale", "Tailscale name not found (DNS)")
-                    fix = "This Mac can't look up Tailscale (.ts.net) names. Check that Tailscale is connected and that \u{201C}Use Tailscale DNS\u{201D} is on in its settings. Or change the unit's Health URL in Settings → Storage to its IP address."
-                } else {
-                    (key, what) = ("dns", "name not found (DNS)")
-                    fix = "This Mac can't look up the unit's name. Check your DNS server, and check the name in its Health URL in Settings → Storage. An IP address works there too."
-                }
-            case .timedOut?:
-                (key, what) = ("timeout", "not responding")
-                fix = "The status check timed out. Check that the unit is powered on, awake and on the network. If its address changed, update its Health URL in Settings → Storage."
-            case .cannotConnectToHost?:
-                (key, what) = ("refused", "can't connect to DSM")
-                fix = "Nothing accepted the connection. The unit may be off or restarting, or DSM may be on a different port. Check the Health URL in Settings → Storage."
-            case .notConnectedToInternet?, .networkConnectionLost?:
-                (key, what) = ("network", "network connection lost")
-                fix = "Check this Mac's own network connection."
-            default:
-                (key, what) = ("other-\(code?.rawValue ?? 0)", "status check failed")
-                fix = (error?.localizedDescription ?? "No response.") + " Check the Health URL in Settings → Storage."
+    // MARK: Failed checks
+
+    /// A failed DSM health check. `mounted` only changes the reassurance: a
+    /// mounted share is still usable, only the check is failing.
+    static func unreachable(_ error: Error?, host: String, certRefused: Bool, mounted: Bool) -> LightCause {
+        let c = connection(error, host: host, certRefused: certRefused, settings: "Settings → Storage")
+        return LightCause(key: "nas-\(c.key)-\(mounted)", what: c.what,
+                          fix: (mounted ? "The share is still mounted, so its files are available; only the status check is failing.\n\n"
+                                        : "The share isn't mounted either.\n\n") + c.fix,
+                          target: host)
+    }
+
+    /// A failed service health check. An app on this Mac that refuses the
+    /// connection simply isn't running, which is worth saying outright.
+    static func serviceDown(_ error: Error?, host: String, port: Int?, certRefused: Bool, canRelaunch: Bool) -> LightCause {
+        let local = ["127.0.0.1", "localhost", "::1", "0.0.0.0"].contains(host.lowercased())
+        let target = port.map { "\(host):\($0)" } ?? host
+        let action: Action = local && canRelaunch ? .relaunch : .none
+        if local, !certRefused {
+            if (error as? URLError)?.code == .timedOut {
+                return LightCause(key: "svc-hung", what: "running but not responding",
+                                  fix: "Something is listening on this Mac but didn't answer in time. It may be busy or still starting. If this lasts more than a few minutes, quit and reopen it.",
+                                  target: target, action: action)
+            }
+            if (error as? URLError)?.code == .cannotConnectToHost {
+                return LightCause(key: "svc-stopped", what: "not running",
+                                  fix: "Nothing is answering on this Mac at the address below. Relaunch it. If it is already open, its port may have changed: update the Health URL in Settings → Services.",
+                                  target: target, action: action)
             }
         }
-        return StorageCause(key: "\(key)-\(mounted)", what: what,
-                            fix: (mounted ? "The share is still mounted, so its files are available; only the status check is failing.\n\n"
-                                          : "The share isn't mounted either.\n\n") + fix,
-                            target: host)
+        let c = connection(error, host: host, certRefused: certRefused, settings: "Settings → Services")
+        return LightCause(key: "svc-\(c.key)", what: c.what, fix: c.fix, target: target, action: action)
+    }
+
+    private static func connection(_ error: Error?, host: String, certRefused: Bool,
+                                   settings: String) -> (key: String, what: String, fix: String) {
+        if certRefused {
+            return ("cert", "certificate refused",
+                    "It is presenting a different TLS certificate than the one Charopos remembers, so the connection was blocked. If you replaced the certificate, or the device regenerated its own, accept it in Settings → Services → Certificates.")
+        }
+        let code = (error as? URLError)?.code
+        switch code {
+        case .cannotFindHost?, .dnsLookupFailed?:
+            if host.lowercased().hasSuffix(".ts.net") {
+                return ("dns-tailscale", "Tailscale name not found (DNS)",
+                        "This Mac can't look up Tailscale (.ts.net) names. Check that Tailscale is connected and that \u{201C}Use Tailscale DNS\u{201D} is on in its settings. Or change the Health URL in \(settings) to the device's IP address.")
+            }
+            return ("dns", "name not found (DNS)",
+                    "This Mac can't look up the name. Check your DNS server, and check the name in the Health URL in \(settings). An IP address works there too.")
+        case .timedOut?:
+            return ("timeout", "not responding",
+                    "The status check timed out. Check that the device is powered on, awake and on the network. If its address changed, update the Health URL in \(settings).")
+        case .cannotConnectToHost?:
+            return ("refused", "connection refused",
+                    "Nothing accepted the connection. The device may be off or restarting, or the port may be wrong. Check the Health URL in \(settings).")
+        case .notConnectedToInternet?, .networkConnectionLost?:
+            return ("network", "network connection lost", "The connection dropped. Check this Mac's own network connection.")
+        default:
+            return ("other-\(code?.rawValue ?? 0)", "status check failed",
+                    (error?.localizedDescription ?? "No response.") + " Check the Health URL in \(settings).")
+        }
+    }
+
+    // MARK: Warnings an app reports about itself
+
+    /// Sonarr / Radarr / Lidarr / Prowlarr `/health` items → a cause, or nil when
+    /// nothing needs attention. "Update available" is left out: the blue pill
+    /// already says it. Apps reporting identical problems share a key.
+    static func arrHealth(_ items: [[String: Any]]) -> LightCause? {
+        let problems = items.filter {
+            let t = $0["type"] as? String ?? ""
+            guard t == "warning" || t == "error" else { return false }
+            let msg = ($0["message"] as? String ?? "").lowercased()
+            return ($0["source"] as? String) != "UpdateCheck" && !msg.contains("update is available")
+        }
+        guard !problems.isEmpty else { return nil }
+        let messages = problems.map { redact($0["message"] as? String ?? "Unspecified problem") }
+        // Only the apps' own wiki: the link comes from a service response.
+        let link = problems.compactMap { $0["wikiUrl"] as? String }.first {
+            guard let u = URL(string: $0) else { return false }
+            return u.scheme == "https" && u.host == "wiki.servarr.com"
+        } ?? ""
+        return warning(messages, key: "arr", noun: "problem",
+                       advice: "This is the app's own report. Open it and go to System → Status for details. The light clears by itself once the problem is gone.",
+                       link: link)
+    }
+
+    static func sabnzbd(paused: Bool, warningCount: Int, messages: [String]) -> LightCause? {
+        guard paused || warningCount > 0 else { return nil }
+        let action: Action = paused ? .resumeDownloads : .none
+        let pausedText = "Downloads are paused. Resume them here or in SABnzbd."
+        guard warningCount > 0 else {
+            return LightCause(key: "sab-paused", what: "downloads are paused", fix: pausedText, action: action)
+        }
+        let advice = "Open SABnzbd and look at its Warnings list. Once you've dealt with them, clear the list there to turn this light green."
+        var c = messages.isEmpty
+            ? LightCause(key: "sab-warn", what: "\(warningCount) warning\(warningCount == 1 ? "" : "s")", fix: advice)
+            : warning(messages.map(redact), key: "sab", noun: "warning", advice: advice)
+        if paused {
+            c = LightCause(key: c.key + "-paused", what: "paused, " + c.what, fix: pausedText + "\n\n" + c.fix, action: action)
+        }
+        return c
+    }
+
+    /// `mode=warnings` rows: objects in current SABnzbd, "date\ntype\ntext"
+    /// strings in old ones. Newest first, duplicates dropped.
+    static func sabWarningTexts(_ raw: Any?) -> [String] {
+        var seen = Set<String>()
+        return ((raw as? [Any]) ?? []).reversed().compactMap { row in
+            if let d = row as? [String: Any] { return d["text"] as? String }
+            return (row as? String)?.components(separatedBy: "\n").dropFirst(2).joined(separator: " ")
+        }.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    static func piholeDisabled(onTimer: Bool) -> LightCause {
+        LightCause(key: "pihole-off", what: "ad blocking is turned off",
+                   fix: "DNS still works, but nothing is being blocked. " + (onTimer
+                        ? "It is on a timer and will turn itself back on."
+                        : "Turn blocking back on in Pi-hole's admin page."))
+    }
+
+    static let tailscaleDown = LightCause(
+        key: "tailscale-down", what: "not connected",
+        fix: "This Mac has no Tailscale address, so it can't reach your other devices through Tailscale and they can't reach it. Relaunch to reconnect. If that doesn't work, open Tailscale and sign in.",
+        action: .relaunch)
+
+    private static func warning(_ messages: [String], key: String, noun: String, advice: String, link: String = "") -> LightCause {
+        let shown = messages.prefix(5).map { messages.count == 1 ? $0 : "• " + $0 }.joined(separator: "\n")
+        let more = messages.count > 5 ? "\n…and \(messages.count - 5) more" : ""
+        return LightCause(key: key + ":" + messages.sorted().joined(separator: "|"),
+                          what: messages.count == 1 ? messages[0] : "\(messages.count) \(noun)s reported",
+                          fix: shown + more + "\n\n" + advice, link: link)
+    }
+
+    /// These messages reach the log, the API and alerts, and can quote a request
+    /// URL. Strip credentials, flatten to one line, bound the length.
+    static func redact(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: #"(?i)\b(api_?key|pass(word|key|wd)?|token|auth|secret|r)=[^&\s"']+"#,
+                                       with: "$1=***", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"://[^/\s@]+@"#, with: "://***@", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        return t.count > 300 ? String(t.prefix(300)) + "…" : t
     }
 }
 
 /// One line of the "what's wrong" banner: a cause plus everything it affects.
-struct StorageIssue: Identifiable, Equatable {
+struct LightIssue: Identifiable, Equatable {
     let id: String
     let title: String
     let detail: String
     let severe: Bool          // red rather than orange
-    let action: StorageCause.Action
+    let action: LightCause.Action
+    var link: String = ""
+    var openLabel: String = ""    // "Open Sonarr" when it affects one thing with a web UI
+    var openURL: String = ""
+    var members: [String] = []    // ids affected, for relaunch
 }
 
 enum RunState: Equatable {
