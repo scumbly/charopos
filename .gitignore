@@ -18,3 +18,6 @@ CharoposRemote
 # open-sourcing plan. Both discuss the maintainer's own homelab.
 CLAUDE.md
 PUBLIC_RELEASE_PLAN.md
+
+# Local click tests (Tests/run.sh); not needed to build or use the app
+Tests/

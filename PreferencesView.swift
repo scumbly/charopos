@@ -794,6 +794,9 @@ struct PreferencesView: View {
                         .help("Forget this host's certificate — the next connection will trust what it presents")
                     }
                 }
+            }
+            Divider().padding(.vertical, 2)
+                // Not on the ForEach above: that would attach one alert per host.
                 .alert("Trust the certificate this host is presenting?",
                        isPresented: Binding(get: { pendingTrustHost != nil },
                                             set: { if !$0 { pendingTrustHost = nil } }),
@@ -807,8 +810,6 @@ struct PreferencesView: View {
                 } message: { host in
                     Text("Charopos will pin the key \(host) is presenting now and resume talking to it, including sending its password. Do this only if you know why the certificate changed — a NAS you rebuilt, a certificate you replaced, or a DSM that regenerated its own. If you didn't expect the change, leave it refused and find out why first.")
                 }
-            }
-            Divider().padding(.vertical, 2)
             Button("Forget Pinned Certificates…") { showForgetCertsAlert = true }
                 .alert("Forget every remembered certificate?", isPresented: $showForgetCertsAlert) {
                     Button("Forget", role: .destructive) {

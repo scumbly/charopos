@@ -40,6 +40,7 @@ private struct ServerAboutView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     static weak var shared: AppDelegate?
     private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
     private var cancellable: AnyCancellable?
     private var actionMenuItems: [(NSMenuItem, String)] = []
     private var openAtLoginItem: NSMenuItem?
@@ -176,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         rebuildMenuBarMenu()
+        wireStatusButton()
         updateMenuBarIcon()
         cancellable = Runner.shared.objectWillChange
             .receive(on: RunLoop.main)
@@ -250,7 +252,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(setupItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Charopos", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        statusItem?.menu = menu
+        statusMenu = menu
+    }
+
+    /// Left click opens the window; right click (or Control-click) opens the menu.
+    /// The menu is attached only while it's open: a permanently attached one takes
+    /// every click, and the button's action never fires.
+    @objc func statusItemClicked(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        let wantsMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        guard wantsMenu, let statusItem else { openWindow(); return }
+        statusItem.menu = statusMenu
+        statusItem.button?.performClick(nil)   // returns once the menu closes
+        statusItem.menu = nil
+    }
+
+    private func wireStatusButton() {
+        guard let button = statusItem?.button else { return }
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.toolTip = "Click to open. Right-click for the menu."
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -419,6 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let anyBlue = (runner.sabQueueCount ?? 0) > 0
             || (runner.sonarrQueueCount ?? 0) > 0
             || (runner.radarrQueueCount ?? 0) > 0
+            || (runner.lidarrQueueCount ?? 0) > 0
             || !runner.arrUpdatesAvailable.isEmpty
             || runner.sabUpdateAvailable
             || runner.cloudKeyUpdateAvailable

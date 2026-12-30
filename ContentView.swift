@@ -48,6 +48,12 @@ private struct UpdateAction: Identifiable {
     let url: String?
     let scriptItem: ScriptItem?   // set for DSM (4-button dialog); nil for service updates
     let nasId: String?  // non-nil for NAS updates; triggers 4-button dialog
+    var packages: LightIssue? = nil   // the unit's package updates, mentioned alongside DSM's
+
+    var message: String {
+        guard let packages else { return "\(label) has an update available." }
+        return "\(label) has a DSM update available.\n\n\(packages.title)\n\(packages.detail)"
+    }
 }
 
 
@@ -182,7 +188,7 @@ struct ContentView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { action in
-            Text("\(action.label) has an update available.")
+            Text(action.message)
         }
     }
 
@@ -303,6 +309,8 @@ struct ContentView: View {
         case "cloudkey": return runner.cloudKeyUpdateAvailable
         case "plex":     return runner.plexUpdateAvailable
         case "pihole":   return runner.piholeUpdateAvailable
+        case "overseerr": return runner.overseerrUpdateAvailable
+        case "tautulli": return runner.tautulliUpdateAvailable
         default:         return false
         }
     }
@@ -570,11 +578,13 @@ struct ContentView: View {
                                 + (nasHasUpdate ? ", update available" : "")
                                 + (packages == nil ? "" : ", package updates available")
                             let pill = Button {
-                                if nasState == "red" {
+                                if cause?.key == "crashed" {
+                                    showIssue(cause)   // remounting won't help a crashed volume
+                                } else if nasState == "red" {
                                     confirmAction = ConfirmAction(id: nas.id, label: nas.label, kind: .nas)
                                 } else if nasHasUpdate,
                                    let item = Runner.items.first(where: { $0.id == "dsm-update" }) {
-                                    pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id)
+                                    pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id, packages: packages)
                                 } else if nasState == "orange", let cause {
                                     showIssue(cause)
                                 } else if let packages {
@@ -605,7 +615,7 @@ struct ContentView: View {
                                 }
                                 if nasHasUpdate, let item = Runner.items.first(where: { $0.id == "dsm-update" }) {
                                     Button("Update DSM\u{2026}") {
-                                        pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id)
+                                        pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id, packages: packages)
                                     }
                                 }
                             }

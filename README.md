@@ -85,7 +85,7 @@ You can re-run the whole flow later from the menu-bar item (**Run Setup Again…
 
 ## The three surfaces
 
-**Menu bar and main window.** The primary interface on the server itself. The menu-bar icon takes the colour of the worst current state, so a glance at the corner of the screen is usually enough.
+**Menu bar and main window.** The primary interface on the server itself. The menu-bar icon takes the colour of the worst current state, so a glance at the corner of the screen is usually enough. Click it to open the window; right-click for the menu.
 
 **Web dashboard.** Served by the app at `http://<your-mac>:8787` and readable on anything with a browser. This is the portable half of Charopos — it's plain HTML and has no macOS dependencies.
 

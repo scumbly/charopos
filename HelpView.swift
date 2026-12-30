@@ -53,9 +53,9 @@ enum HelpContent {
             """),
         HelpTopic(id: "menu-bar", section: "Getting Started", title: "The Menu-Bar Icon", symbol: "menubar.rectangle",
             body: """
-            Charopos lives in the menu bar. The icon's color mirrors the overall status (green/orange/red/blue), so you can tell at a glance whether anything needs attention without opening the window.
+            Charopos lives in the menu bar. Click the icon to open the window; right-click it for the menu. The icon's color mirrors the overall status (green/orange/red/blue), so you can tell at a glance whether anything needs attention without opening the window.
 
-            Click it for a menu with **Open Charopos**, the same **Actions** available in the action rows, **Settings…**, **Run Setup Again…** (re-enter onboarding), and display options (Open at Login, Show Window at Startup, Hide Dock Icon).
+            The right-click menu has **Open Charopos**, the same **Actions** available in the action rows, **Settings…**, **Run Setup Again…** (re-enter onboarding), and display options (Open at Login, Show Window at Startup, Hide Dock Icon).
             """),
 
         // MARK: Actions — migrated from the old per-row (i) popovers

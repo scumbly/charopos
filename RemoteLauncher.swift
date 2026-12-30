@@ -20,7 +20,9 @@ struct RemoteService: Identifiable, Equatable {
     let label: String
     let ok: Bool
     let warn: Bool
+    var pending: Bool = false     // not checked yet since the server started
     var issue: String = ""   // why it isn't green ("" when it is, or on older servers)
+    var issueKey: String = ""     // which banner entry explains it
     let url: String?
     let badge: Int?
     let update: Bool
@@ -33,6 +35,7 @@ struct RemoteNASUnit: Identifiable, Equatable {
     let state: String   // "green" | "orange" | "red" | "grey" — health only
     var update: Bool = false   // DSM update pending (independent of health)
     let url: String?    // nil for volume lights that have no web UI
+    var issueKey: String = ""     // which banner entry explains it
     var mountable: Bool = false   // local volume — tapping toggles mount/unmount
     var issue: String = ""        // why it isn't green ("" when it is, or on older servers)
     var packagesTitle: String = ""    // Package Center updates, worded by the server ("" = none)
@@ -205,7 +208,9 @@ final class RemoteModel: ObservableObject {
                     return RemoteService(id: id, label: label,
                                          ok: d["ok"] as? Bool ?? false,
                                          warn: d["warn"] as? Bool ?? false,
+                                         pending: d["pending"] as? Bool ?? false,
                                          issue: d["issue"] as? String ?? "",
+                                         issueKey: d["issueKey"] as? String ?? "",
                                          url: d["url"] as? String,
                                          badge: d["badge"] as? Int,
                                          update: d["update"] as? Bool ?? false,
@@ -218,6 +223,7 @@ final class RemoteModel: ObservableObject {
                                          state: d["state"] as? String ?? "red",
                                          update: d["update"] as? Bool ?? false,
                                          url: d["url"] as? String,
+                                         issueKey: d["issueKey"] as? String ?? "",
                                          mountable: d["mountable"] as? Bool ?? false,
                                          issue: d["issue"] as? String ?? "",
                                          packagesTitle: d["packagesTitle"] as? String ?? "",
@@ -398,6 +404,12 @@ private struct RemoteUpdateAction: Identifiable {
     let url: String?
     let runPath: String
     let singleRunPath: String?  // non-nil for NAS updates; triggers 4-button dialog
+    var packages: RemoteIssue? = nil   // the unit's package updates, mentioned alongside DSM's
+
+    var message: String {
+        guard let packages else { return "\(label) has an update available." }
+        return "\(label) has a DSM update available.\n\n\(packages.title)\n\(packages.detail)"
+    }
 }
 
 /// Inline wrapping layout (mirrors the server app's): children flow and wrap,
@@ -562,12 +574,13 @@ struct RemoteContentView: View {
                                     let isAction    = remoteServiceUpdateIsAction(service.id)
                                     let isStreaming  = lightsConnected && service.streaming
                                     let hasUpdate    = lightsConnected && service.update
-                                    let dotColor: Color = !lightsConnected ? .secondary
+                                    let dotColor: Color = !lightsConnected || service.pending ? .secondary
                                         : !service.ok ? .red
                                         : service.warn ? .orange
                                         : b > 0 ? .blue
                                         : .green
                                     let statusWord = !lightsConnected ? "disconnected"
+                                        : service.pending ? "not yet checked"
                                         : !service.ok ? "down"
                                         : service.warn ? "warning"
                                         : "running"
@@ -585,6 +598,8 @@ struct RemoteContentView: View {
                                             pendingUpdate = RemoteUpdateAction(id: service.id, label: service.label, url: service.url, runPath: "/run/\(remoteServiceUpdateScriptId(service.id))", singleRunPath: nil)
                                         } else if let url = svcURL {
                                             NSWorkspace.shared.open(url)
+                                        } else if lightsConnected {
+                                            showIssue(service.issueKey)
                                         }
                                     } label: {
                                     HStack(spacing: 4) {
@@ -711,13 +726,15 @@ struct RemoteContentView: View {
                                     let a11y: String = "\(nas.label), \(nasWord)" + a11yIssue + a11yUpdate
                                     let pill = Button {
                                         if nasHasUpdate {
-                                            pendingUpdate = RemoteUpdateAction(id: nas.id, label: nas.label, url: nas.url, runPath: "/run/dsm-update", singleRunPath: "/run/dsm-update-single/\(nas.id)")
+                                            pendingUpdate = RemoteUpdateAction(id: nas.id, label: nas.label, url: nas.url, runPath: "/run/dsm-update", singleRunPath: "/run/dsm-update-single/\(nas.id)", packages: packages)
                                         } else if nas.mountable, lightsConnected {
                                             pendingVolume = nas
                                         } else if let packages {
                                             shownIssue = packages
                                         } else if let url = nasURL {
                                             NSWorkspace.shared.open(url)
+                                        } else if lightsConnected {
+                                            showIssue(nas.issueKey)
                                         }
                                     } label: {
                                     HStack(spacing: 4) {
@@ -776,7 +793,7 @@ struct RemoteContentView: View {
                                         }
                                         if nasHasUpdate {
                                             Button("Update DSM\u{2026}") {
-                                                pendingUpdate = RemoteUpdateAction(id: nas.id, label: nas.label, url: nas.url, runPath: "/run/dsm-update", singleRunPath: "/run/dsm-update-single/\(nas.id)")
+                                                pendingUpdate = RemoteUpdateAction(id: nas.id, label: nas.label, url: nas.url, runPath: "/run/dsm-update", singleRunPath: "/run/dsm-update-single/\(nas.id)", packages: packages)
                                             }
                                         }
                                         if nas.mountable, lightsConnected {
@@ -938,7 +955,7 @@ struct RemoteContentView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { action in
-            Text("\(action.label) has an update available.")
+            Text(action.message)
         }
         .alert("Can't update over this connection", isPresented: Binding(
             get: { model.updateBlockedReason != nil },
@@ -981,6 +998,12 @@ struct RemoteContentView: View {
             .frame(width: 44)   // v4.77: snug slot (was 56) — trims slack right of the round button
             .accessibilityLabel(label)
             .help(label)
+    }
+
+    /// Explain a light that has no web page to open instead.
+    private func showIssue(_ key: String) {
+        guard !key.isEmpty else { return }
+        shownIssue = model.issues.first { $0.id == key }
     }
 
     /// Shows `shownIssue`. Lives on the window, not the banner: package lists open
@@ -1289,6 +1312,7 @@ struct RemoteAboutView: View {
 final class RemoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let model = RemoteModel()
     private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
     private var menuBarCancellable: AnyCancellable?
     private var connectionCancellable: AnyCancellable?
     private var aboutWindow: NSWindow?
@@ -1496,11 +1520,34 @@ final class RemoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         menu.addItem(settingsItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Charopos Remote", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        statusItem?.menu = menu
+        // Off, or AppKit re-enables the actions menuWillOpen disables while disconnected.
+        menu.autoenablesItems = false
+        statusMenu = menu
+        wireStatusButton()
         updateMenuBarIcon()
         menuBarCancellable = model.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in DispatchQueue.main.async { self?.updateMenuBarIcon() } }
+    }
+
+    /// Left click opens the window; right click (or Control-click) opens the menu.
+    /// The menu is attached only while it's open: a permanently attached one takes
+    /// every click, and the button's action never fires.
+    @objc func statusItemClicked(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        let wantsMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        guard wantsMenu, let statusItem else { openWindow(); return }
+        statusItem.menu = statusMenu
+        statusItem.button?.performClick(nil)   // returns once the menu closes
+        statusItem.menu = nil
+    }
+
+    private func wireStatusButton() {
+        guard let button = statusItem?.button else { return }
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.toolTip = "Click to open. Right-click for the menu."
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -1616,7 +1663,7 @@ final class RemoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if anyOrange { return "orange" }
 
         let anyBlue = model.services.contains { ($0.badge ?? 0) > 0 || $0.update }
-            || model.nasUnits.contains { $0.update }
+            || model.nasUnits.contains { $0.update || $0.packages != nil }
             || model.updateAvailable
         if anyBlue { return "blue" }
 
@@ -1707,7 +1754,7 @@ private struct RemotePreferencesView: View {
         VStack(spacing: 8) {
             Text("Display Options")
                 .font(.headline)
-            Text("“Show Window at Startup” and “Hide Dock Icon” are now in the menu-bar icon’s menu.")
+            Text("“Show Window at Startup” and “Hide Dock Icon” are in the menu-bar icon’s menu (right-click the icon).")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

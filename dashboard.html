@@ -238,7 +238,7 @@
   #lights .warn::before                         { color: var(--red); }
   #naslights .warn::before                      { color: var(--orange); }
   #naslights .bad::before                       { color: var(--red); }
-  #naslights .idle::before                      { color: var(--border); }
+  #lights .idle::before, #naslights .idle::before { color: var(--border); }
   #lights .issue::before                        { color: var(--orange); }
   #lights .queued::before                       { color: var(--blue); }
   /* Non-color status cues (mirrors the desktop app): shape varies with state so
@@ -251,7 +251,7 @@
   #lights .issue::before, #naslights .warn::before {
     border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%);
   }
-  #naslights .idle::before {
+  #lights .idle::before, #naslights .idle::before {
     background: none; border: 1.5px solid var(--border);
     width: 4px; height: 4px;
   }
@@ -576,7 +576,7 @@ const escArg = s => String(s ?? '')
 
 // Accessible status text for a pill (mirrors the desktop app's VoiceOver labels).
 const svcStatusWord = sv =>
-  sv.streaming ? 'streaming' : !sv.ok ? 'down' : sv.warn ? 'warning'
+  sv.pending ? 'not checked yet' : sv.streaming ? 'streaming' : !sv.ok ? 'down' : sv.warn ? 'warning'
   : sv.update ? 'update available' : (sv.badge > 0 ? sv.badge + ' queued' : 'running');
 const nasStatusWord = nas =>
   (nas.state === 'green' ? 'online' : nas.state === 'orange' ? 'degraded'
@@ -596,17 +596,20 @@ const OVERALL_LABELS = { green: "All Clear", blue: "Update Ready", active: "Acti
 // Blue covers two things: a real update available, or just download-queue activity.
 // "Update Ready" wins when any real update is pending; queue-only blue is "Active".
 function hasRealUpdate(s) {
-  return (s && ((s.services || []).some(sv => sv.update) || (s.nasUnits || []).some(n => n.update)));
+  return (s && ((s.services || []).some(sv => sv.update) || (s.nasUnits || []).some(nasUpdatable)));
 }
 // Advanced section visible? Seeded from ?advanced in the URL, else a saved pref.
 let advancedOn = new URLSearchParams(location.search).has("advanced")
               || localStorage.getItem("advanced") === "1";
 
+// DSM itself, or packages in its Package Center.
+const nasUpdatable = n => !!(n.update || n.packagesTitle);
+
 function overallStatusName(s) {
   if (!s || !s.services) return 'grey';
   if (s.services.some(sv => !sv.ok) || (s.nasUnits || []).some(n => n.state === 'red')) return 'red';
   if ((s.nasUnits || []).some(n => n.state === 'orange') || s.services.some(sv => sv.warn)) return 'orange';
-  if (s.services.some(sv => sv.update || (sv.badge > 0 && !sv.streaming)) || (s.nasUnits || []).some(n => n.update)) return 'blue';
+  if (s.services.some(sv => sv.update || (sv.badge > 0 && !sv.streaming)) || (s.nasUnits || []).some(nasUpdatable)) return 'blue';
   return 'green';
 }
 function setFaviconStatus(name) {
@@ -628,7 +631,7 @@ function overallStatusColor(s) {
   if ((s.nasUnits || []).some(n => n.state === 'orange')
       || s.services.some(sv => sv.warn))                                 return v('--orange');
   if (s.services.some(sv => sv.update || (sv.badge > 0 && !sv.streaming))
-      || (s.nasUnits || []).some(n => n.update))                         return v('--blue');
+      || (s.nasUnits || []).some(nasUpdatable))                         return v('--blue');
   return v('--green');
 }
 
@@ -851,7 +854,8 @@ function render(s) {
 
   const newServices = (s.services || []).map(sv => {
     const queued  = sv.badge > 0 && !sv.streaming;
-    const cls     = sv.streaming ? "ok streaming"
+    const cls     = sv.pending   ? "idle"
+                  : sv.streaming ? "ok streaming"
                   : !sv.ok       ? "warn"
                   : sv.warn      ? "issue"
                   : sv.update    ? "update"
@@ -874,6 +878,8 @@ function render(s) {
     }
     const active = sv.id === embedId ? ' active-embed' : '';
     const noEmb = NO_EMBED.has(sv.id) ? ' no-embed' : '';
+    if (!sv.url && sv.issueKey)
+      return `<a href="#" class="${cls}${noEmb}"${aria}${tip}${badgeAttr} onclick="showIssue('${escArg(sv.issueKey)}');return false;">${badgeHtml}<span>${escHtml(sv.label)}</span></a>`;
     return sv.url
       ? `<a href="#" class="${cls}${active}${noEmb}"${aria} data-id="${sv.id}" onclick="openEmbed('${escArg(sv.url)}','${escArg(sv.label)}','${escArg(sv.id)}');return false;"${tip}${badgeAttr}>${badgeHtml}<span>${escHtml(sv.label)}</span></a>`
       : `<span class="${cls}${noEmb}"${tip}${badgeAttr}${aria} role="img">${badgeHtml}${escHtml(sv.label)}</span>`;
@@ -902,7 +908,7 @@ function render(s) {
     const tipText = nas.issue || nas.packagesTitle || nas.url;
     const tip = tipText ? ` title="${escHtml(tipText)}"` : "";
     const aria = ` aria-label="${escHtml(nas.label)}, ${escHtml(nasStatusWord(nas))}"`;
-    if (nas.update && nas.url)
+    if (nas.update)
       return `<a href="#" class="${cls}"${aria} onclick="showNASUpdateDialog('${escArg(nas.label)}','${escArg(nas.id)}','${escArg(nas.url)}');return false;">${escHtml(nas.label)}</a>`;
     if (nas.packagesTitle)
       return `<a href="#" class="${cls}"${aria}${tip} onclick="showPackagesDialog('${escArg(nas.id)}');return false;">${escHtml(nas.label)}</a>`;
@@ -913,6 +919,8 @@ function render(s) {
       // Volumes aren't iframe-able, so tag them no-embed to hide them in tab mode.
       return `<a href="#" class="${cls} no-embed"${aria}${tip} onclick="confirmVolume('${escArg(nas.id)}','${escArg(nas.label)}',${mounted});return false;">${escHtml(nas.label)}</a>`;
     }
+    if (!nas.url && nas.issueKey)
+      return `<a href="#" class="${cls}${noEmb}"${aria}${tip} onclick="showIssue('${escArg(nas.issueKey)}');return false;">${escHtml(nas.label)}</a>`;
     return nas.url
       ? `<a href="#" class="${cls}${active}${noEmb}"${aria} data-id="${nas.id}" onclick="openEmbed('${escArg(nas.url)}','${escArg(nas.label)}','${escArg(nas.id)}',${nas.noEmbed ? 'true' : 'false'});return false;"${tip}>${escHtml(nas.label)}</a>`
       : `<span class="${cls}${noEmb}"${tip}${aria} role="img">${escHtml(nas.label)}</span>`;
@@ -921,7 +929,7 @@ function render(s) {
 
   // Rebuilt only when the wording changes, so an opened explanation stays open.
   const issuesHTML = (s.issues || []).map(i =>
-    `<details class="${i.severe ? 'severe' : ''}"><summary>${escHtml(i.title)}</summary><p>${escHtml(i.detail)}</p>`
+    `<details class="${i.severe ? 'severe' : ''}" data-key="${escHtml(i.id)}"><summary>${escHtml(i.title)}</summary><p>${escHtml(i.detail)}</p>`
     + (i.runPath ? `<button onclick="act('POST','${escArg(i.runPath)}')">${escHtml(i.runLabel)}</button>` : '')
     + (/^https?:/.test(i.openURL || '') ? `<a href="${escHtml(i.openURL)}" target="_blank" rel="noopener">${escHtml(i.openLabel)}</a>` : '')
     + (/^https:/.test(i.link || '') ? `<a href="${escHtml(i.link)}" target="_blank" rel="noopener">Help page</a>` : '')
@@ -1108,7 +1116,17 @@ function showNASUpdateDialog(label, nasId, url) {
   } else {
     openBtn.hidden = true;
   }
+  const packages = nasPackageInfo[nasId];
+  if (packages) {
+    $('updatedialogtext').textContent = packages.packagesTitle + '\n' + packages.packagesDetail;
+    $('updatedialogtext').hidden = false;
+  }
   $('updatedialog').style.display = 'flex';
+}
+// A light with no web page: open its entry in the explanation list instead.
+function showIssue(key) {
+  const el = [...document.querySelectorAll('#issues details')].find(d => d.dataset.key === key);
+  if (el) { el.open = true; el.scrollIntoView({ block: 'nearest' }); }
 }
 // Package Center updates: informational. Never offers the DSM upgrade buttons.
 let nasPackageInfo = {};

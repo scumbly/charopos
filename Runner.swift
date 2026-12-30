@@ -2156,7 +2156,7 @@ final class Runner: ObservableObject {
         loadedCredentials = current
         piholeSID = nil; piholeNextAuth = .distantPast; piholeBlocking = nil
         qbitSID = nil; qbitNextAuth = .distantPast
-        synoSessions = [:]; synoNextAuth = [:]; nasLoginCauses = [:]; nasPackagesNext = [:]
+        synoSessions = [:]; synoNextAuth = [:]; nasLoginCauses = [:]; nasPackages = [:]; nasPackagesNext = [:]
         // Every warning comes from a credentialed check; the next poll restates it.
         serviceWarnings = [:]; serviceWarnCauses = [:]; refusedServices = []
         checkTautulliUpdate()   // otherwise hourly
@@ -4698,9 +4698,11 @@ final class Runner: ObservableObject {
         }
         let svcPayload: [[String: Any]] = enabledServices.map { s in
             var d: [String: Any] = ["id": s.id, "label": s.label,
-                                    "ok": serviceHealth[s.id] ?? false,
+                                    "ok": serviceHealth[s.id] ?? true,   // not checked yet isn't down
+                                    "pending": serviceHealth[s.id] == nil,
                                     "warn": serviceWarnings[s.id] ?? false,
-                                    "issue": serviceCause(for: s.id)?.what ?? ""]
+                                    "issue": serviceCause(for: s.id)?.what ?? "",
+                                    "issueKey": serviceCause(for: s.id)?.key ?? ""]
             // Remote clients get openURL (Tailscale hostnames etc.);
             // only fall back to url if there's no dedicated openURL.
             if let link = s.openURL ?? s.url { d["url"] = link }
@@ -4733,6 +4735,7 @@ final class Runner: ObservableObject {
              "packagesDetail": packageInfo(for: nas)?.detail ?? "",
              "state": nasHealthState(for: nas.id),
              "issue": nasCause(for: nas.id)?.what ?? "",
+             "issueKey": nasCause(for: nas.id)?.key ?? "",
              "update": nasHasUpdate(for: nas.id),
              "noEmbed": true,   // Synology DSM blocks iframe embedding — open in a new tab
              "url": nas.openURL]
