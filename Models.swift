@@ -32,6 +32,65 @@ struct LocalVolume: Identifiable {
     var suppressSpaceAlert: Bool = false   // drives expected to stay full: no orange light / alert over threshold
 }
 
+/// Why one NAS unit or volume isn't green, in words a user can act on.
+/// `key` identifies the cause, so units failing for the same reason (one DNS
+/// outage takes out every NAS at once) collapse into a single line.
+struct StorageCause: Equatable {
+    enum Action: String { case none, mount }
+    let key: String
+    let what: String          // short: reads after "Music: "
+    let fix: String           // what it means and what to do about it
+    var target: String = ""   // host that was checked, when there is one
+    var action: Action = .none
+
+    /// Turn a failed DSM health check into a cause. `mounted` only changes the
+    /// reassurance: a mounted share is still usable, only the check is failing.
+    static func unreachable(_ error: Error?, host: String, certRefused: Bool, mounted: Bool) -> StorageCause {
+        let code = (error as? URLError)?.code
+        let key, what, fix: String
+        if certRefused {
+            (key, what) = ("cert", "certificate refused")
+            fix = "It is presenting a different TLS certificate than the one Charopos remembers, so the connection was blocked. If you replaced the certificate, or DSM regenerated its own, accept it in Settings → Services → Certificates."
+        } else {
+            switch code {
+            case .cannotFindHost?, .dnsLookupFailed?:
+                if host.lowercased().hasSuffix(".ts.net") {
+                    (key, what) = ("dns-tailscale", "Tailscale name not found (DNS)")
+                    fix = "This Mac can't look up Tailscale (.ts.net) names. Check that Tailscale is connected and that \u{201C}Use Tailscale DNS\u{201D} is on in its settings. Or change the unit's Health URL in Settings → Storage to its IP address."
+                } else {
+                    (key, what) = ("dns", "name not found (DNS)")
+                    fix = "This Mac can't look up the unit's name. Check your DNS server, and check the name in its Health URL in Settings → Storage. An IP address works there too."
+                }
+            case .timedOut?:
+                (key, what) = ("timeout", "not responding")
+                fix = "The status check timed out. Check that the unit is powered on, awake and on the network. If its address changed, update its Health URL in Settings → Storage."
+            case .cannotConnectToHost?:
+                (key, what) = ("refused", "can't connect to DSM")
+                fix = "Nothing accepted the connection. The unit may be off or restarting, or DSM may be on a different port. Check the Health URL in Settings → Storage."
+            case .notConnectedToInternet?, .networkConnectionLost?:
+                (key, what) = ("network", "network connection lost")
+                fix = "Check this Mac's own network connection."
+            default:
+                (key, what) = ("other-\(code?.rawValue ?? 0)", "status check failed")
+                fix = (error?.localizedDescription ?? "No response.") + " Check the Health URL in Settings → Storage."
+            }
+        }
+        return StorageCause(key: "\(key)-\(mounted)", what: what,
+                            fix: (mounted ? "The share is still mounted, so its files are available; only the status check is failing.\n\n"
+                                          : "The share isn't mounted either.\n\n") + fix,
+                            target: host)
+    }
+}
+
+/// One line of the "what's wrong" banner: a cause plus everything it affects.
+struct StorageIssue: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let detail: String
+    let severe: Bool          // red rather than orange
+    let action: StorageCause.Action
+}
+
 enum RunState: Equatable {
     case idle
     case running

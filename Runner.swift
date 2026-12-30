@@ -560,6 +560,9 @@ final class Runner: ObservableObject {
     /// A refused host reads as an ordinary unreachable unit otherwise, which is
     /// exactly the confusion this exists to remove.
     @Published var certMismatchHosts: Set<String> = []
+    /// Why each non-green NAS unit / volume is that way, keyed by id. Written by
+    /// the same polls that set the light, so the two can't disagree.
+    @Published var storageCauses: [String: StorageCause] = [:]
 
     /// Last-seen BSD device identifier per local volume id (e.g. "disk10s1"),
     /// captured while the volume is mounted and persisted across unmount and
@@ -2028,6 +2031,7 @@ final class Runner: ObservableObject {
         nasOfflineAlerted = nasOfflineAlerted.intersection(liveNASIDs)
         let liveVolIDs = Set(localVolumes.map(\.id))
         volumeHealth.keys.filter  { !liveVolIDs.contains($0) }.forEach { volumeHealth.removeValue(forKey: $0) }
+        storageCauses.keys.filter { !liveVolIDs.contains($0) && !liveNASIDs.contains($0) }.forEach { storageCauses.removeValue(forKey: $0) }
         // Disk-space Prowl debounce is keyed by NAS *and* local-volume ids — prune
         // against the union so a removed-then-readded id gets a fresh hourly window.
         let liveDiskIDs = liveNASIDs.union(liveVolIDs)
@@ -2058,25 +2062,38 @@ final class Runner: ObservableObject {
                 let reason = mounted ? "mounted (no reachability check)" : "not mounted"
                 if state != nasHealth[id] { AppLog.shared.write("NAS \(label): \(reason)") }
                 nasHealth[id] = state
+                setCause(StorageCause(key: "no-url-\(mounted)", what: "no valid Health URL",
+                                      fix: "Charopos has no address to check. Set the unit's Health URL (usually https://<nas>:5001) in Settings → Storage."), for: id)
                 handleNASHealthUpdate(id: id, label: label, state: state)
                 continue
             }
             healthSession.dataTask(with: url) { [weak self] _, response, error in
                 let reachable = error == nil && response != nil
+                // A pin refusal surfaces as a plain cancellation, so only blame the
+                // certificate when this request was actually cancelled.
+                let certRefused = (error as? URLError)?.code == .cancelled
+                    && (Self.pinKey(forURL: nas.checkURL).map { CertPinStore.shared.mismatchedHosts.contains($0) } ?? false)
+                let failure = StorageCause.unreachable(error, host: url.host ?? nas.checkURL,
+                                                       certRefused: certRefused, mounted: mounted)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     let state: String
                     let reason: String
+                    var cause: StorageCause? = nil
                     switch (reachable, mounted) {
                     case (true,  true):
                         self.nasMountedUnreachableCount[id] = 0
                         state = "green";  reason = "online"
                     case (false, false):
                         self.nasMountedUnreachableCount[id] = 0
-                        state = "red";    reason = "offline — not reachable, not mounted"
+                        state = "red";    reason = "offline — not mounted, \(failure.what)"
+                        cause = failure
                     case (true,  false):
                         self.nasMountedUnreachableCount[id] = 0
                         state = "orange"; reason = "reachable but not mounted"
+                        cause = StorageCause(key: "unmounted", what: "online, but not mounted",
+                                             fix: "The unit is up but its share isn't mounted at the expected Mount Point. Run NAS Refresh to mount it. If that doesn't help, check its Mount Source and Mount Point in Settings → Storage.",
+                                             action: .mount)
                     default: // mounted but not reachable — the volume is fine; the DSM web
                              // endpoint just blipped. Hold (staying green) until it's been
                              // unreachable for several consecutive checks before going orange,
@@ -2087,10 +2104,12 @@ final class Runner: ObservableObject {
                         if n < Self.nasUnreachableHoldPolls {
                             return   // transient blip: stay green, log nothing (~10s/check)
                         }
-                        state = "orange"; reason = "mounted but not reachable for \(n) checks"
+                        state = "orange"; reason = "mounted but not reachable for \(n) checks — \(failure.what)"
+                        cause = failure
                     }
                     if state != self.nasHealth[id] { AppLog.shared.write("NAS \(label): \(reason)") }
                     self.nasHealth[id] = state
+                    self.setCause(cause, for: id)
                     self.handleNASHealthUpdate(id: id, label: label, state: state)
                 }
             }.resume()
@@ -2106,12 +2125,60 @@ final class Runner: ObservableObject {
             if alertNASOffline && n >= 3 && !nasOfflineAlerted.contains(id) {
                 nasOfflineAlerted.insert(id)
                 sendProwlNotification(event: "NAS Offline",
-                                      description: "\(label) is unreachable")
+                                      description: "\(label) is unreachable" + (storageCauses[id].map { ": \($0.what)" } ?? ""))
             }
         } else {
             nasOfflineCount[id] = 0
             nasOfflineAlerted.remove(id)
         }
+    }
+
+    /// Gated on a change so a standing fault doesn't republish every poll.
+    private func setCause(_ cause: StorageCause?, for id: String) {
+        if storageCauses[id] != cause { storageCauses[id] = cause }
+    }
+
+    /// Why a NAS light isn't green, or nil when it is.
+    func nasCause(for id: String) -> StorageCause? {
+        if nasAlertState[id] == "crashed" {
+            return StorageCause(key: "crashed", what: "DSM reports a crashed volume or system fault",
+                                fix: "Open DSM and check Storage Manager now. Make sure your backups are current before repairing anything.")
+        }
+        let state = nasHealth[id]
+        if state == "green" { return nil }
+        return storageCauses[id] ?? StorageCause(key: "pending", what: "waiting for the first status check",
+                                                 fix: "Charopos hasn't had a clear answer from this unit yet. This should resolve within about a minute.")
+    }
+
+    func volumeCause(for id: String) -> StorageCause? {
+        volumeHealth[id] == "orange" ? storageCauses[id] : nil
+    }
+
+    /// Everything wrong with storage right now, one entry per distinct cause.
+    /// All three surfaces show this list; the wording lives only here.
+    var storageIssues: [StorageIssue] {
+        struct Hit { let label: String; let cause: StorageCause; let isNAS: Bool; let red: Bool }
+        let hits = nasUnits.compactMap { n in
+            nasCause(for: n.id).map { Hit(label: n.label, cause: $0, isNAS: true, red: nasHealthState(for: n.id) == "red") }
+        } + localVolumes.compactMap { v in
+            volumeCause(for: v.id).map { Hit(label: v.label, cause: $0, isNAS: false, red: false) }
+        }
+        var order: [String] = []
+        var groups: [String: [Hit]] = [:]
+        for h in hits where h.cause.key != "pending" {
+            if groups[h.cause.key] == nil { order.append(h.cause.key) }
+            groups[h.cause.key, default: []].append(h)
+        }
+        let issues = order.map { key -> StorageIssue in
+            let g = groups[key]!, cause = g[0].cause
+            let allNAS = g.count > 1 && g.count == nasUnits.count && g.allSatisfy(\.isNAS)
+            let who = allNAS ? "All \(g.count) NAS units" : g.map(\.label).joined(separator: ", ")
+            let targets = g.filter { !$0.cause.target.isEmpty }.map { "\($0.label): \($0.cause.target)" }
+            return StorageIssue(id: key, title: "\(who): \(cause.what)",
+                                detail: cause.fix + (targets.isEmpty ? "" : "\n\nChecked:\n" + targets.joined(separator: "\n")),
+                                severe: g.contains(where: \.red), action: cause.action)
+        }
+        return issues.filter(\.severe) + issues.filter { !$0.severe }
     }
 
     /// The display state for a NAS light, overlaying DSM status onto the base state.
@@ -3020,6 +3087,8 @@ final class Runner: ObservableObject {
                             AppLog.shared.write("Volume \(label): disk attributes unavailable")
                         }
                         self?.volumeHealth[id] = "orange"
+                        self?.setCause(StorageCause(key: "attrs", what: "can't read disk information",
+                                                    fix: "The volume is mounted but macOS couldn't report its size. Try unmounting and remounting it. If it keeps happening, run First Aid in Disk Utility."), for: id)
                     }
                     return
                 }
@@ -3040,6 +3109,10 @@ final class Runner: ObservableObject {
                         }
                     }
                     self?.volumeHealth[id] = newState
+                    self?.setCause(newState == "orange"
+                        ? StorageCause(key: "full-\(id)", what: "\(Int(pct))% full",
+                                       fix: "It is above the \(Int(threshold))% warning level. Free some space, raise the level in Settings → Notifications → Storage, or turn on Suppress space alerts for this volume in Settings → Storage.")
+                        : nil, for: id)
                 }
             }
         }
@@ -3491,7 +3564,7 @@ final class Runner: ObservableObject {
     /// The key `CertPinStore` files a host under, derived from a configured URL.
     /// Must match `PinningTrustDelegate`'s format: bare host on 443, `host:port`
     /// otherwise.
-    static func pinKey(forURL raw: String) -> String? {
+    nonisolated static func pinKey(forURL raw: String) -> String? {
         guard let u = URL(string: raw), let host = u.host, !host.isEmpty else { return nil }
         let port = u.port ?? (u.scheme?.lowercased() == "https" ? 443 : 80)
         return port == 443 ? host : "\(host):\(port)"
@@ -3504,16 +3577,6 @@ final class Runner: ObservableObject {
     func refreshCertMismatches() {
         let hosts = CertPinStore.shared.mismatchedHosts
         if hosts != certMismatchHosts { certMismatchHosts = hosts }
-    }
-
-    /// Whether this NAS unit's health check is being refused because its TLS key
-    /// changed. That refusal is indistinguishable from a network fault in the
-    /// state machine — both land on "mounted but not reachable" — so the light
-    /// needs this to explain itself.
-    func nasCertRefused(for id: String) -> Bool {
-        guard let nas = nasUnits.first(where: { $0.id == id }),
-              let key = Self.pinKey(forURL: nas.checkURL) else { return false }
-        return certMismatchHosts.contains(key)
     }
 
     /// The name this pinned host goes by elsewhere in the app — a NAS unit's
@@ -3936,6 +3999,7 @@ final class Runner: ObservableObject {
         nasAlertState = [:]
         volumeHealth  = [:]
         certMismatchHosts = []
+        storageCauses = [:]
         // Health/queue/NAS/volume state restores on the next 2s/10s pollAll, but the
         // update flags only refresh at launch + hourly — re-run them now so real update
         // indicators (e.g. an available *arr/SAB/Plex update) come back immediately
@@ -3956,6 +4020,7 @@ final class Runner: ObservableObject {
         plexUpdateAvailable = false; piholeUpdateAvailable = false
         arrUpdatesAvailable = []
         nasHealth = Dictionary(nasUnits.map { ($0.id, "green") }, uniquingKeysWith: { a, _ in a })
+        storageCauses = [:]
         nasAlertState = [:]
         // Scenario variations pick NAS units by position (safe for any roster size).
         let nasIDs = nasUnits.map(\.id)
@@ -3983,7 +4048,10 @@ final class Runner: ObservableObject {
             if let v = firstVol { volumeHealth[v] = "orange" }  // volume near-full
         case 1:  // Attention — warnings only, nothing down
             serviceWarnings = ["pihole": true]                  // PiHole disabled (orange)
-            if let n = nid(1) { nasHealth[n] = "orange" }
+            if let n = nid(1) {
+                nasHealth[n] = "orange"
+                storageCauses[n] = .unreachable(URLError(.timedOut), host: "nas.example", certRefused: false, mounted: true)
+            }
             if let v = firstVol { volumeHealth[v] = "orange" }
         case 2:  // Update — updates pending across the board, otherwise clean
             arrUpdatesAvailable = ["sonarr", "radarr", "lidarr", "prowlarr"]
@@ -4289,6 +4357,7 @@ final class Runner: ObservableObject {
             // `update` flags a pending DSM update (so it can show over any base).
             ["id": nas.id, "label": nas.label,
              "state": nasHealthState(for: nas.id),
+             "issue": nasCause(for: nas.id)?.what ?? "",
              "update": nasHasUpdate(for: nas.id),
              "noEmbed": true,   // Synology DSM blocks iframe embedding — open in a new tab
              "url": nas.openURL]
@@ -4296,6 +4365,7 @@ final class Runner: ObservableObject {
         let volData: [[String: Any]] = localVolumes.map { vol in
             ["id": vol.id, "label": vol.label,
              "state": volumeHealth[vol.id] ?? "grey",
+             "issue": volumeCause(for: vol.id)?.what ?? "",
              "update": false,    // local volumes have no update concept
              "mountable": true]   // remote/web: click toggles mount/unmount via /mount|/unmount
             // no "url" key — remote/web renders without a link
@@ -4304,6 +4374,8 @@ final class Runner: ObservableObject {
                 "anyScriptRunning": anyScriptRunning,
                 "services": svcPayload,
                 "nasUnits": nasData + volData,
+                "issues": storageIssues.map { ["id": $0.id, "title": $0.title, "detail": $0.detail,
+                                               "severe": $0.severe, "action": $0.action.rawValue] as [String: Any] },
                 "version": appVersion,
                 "osUpdate": pendingOSUpdates,
                 // New-service log tabs the remote/web dropdowns should surface

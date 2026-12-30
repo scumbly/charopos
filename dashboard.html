@@ -42,6 +42,13 @@
   header img { width: 76px; height: 76px; border-radius: 16px; }
   header h1 { font-size: 22px; margin: 0; }
   #ver { font-size: 11px; color: var(--sub); margin-top: 1px; }
+  /* Storage problems, in words. Outside #advanced-section so it shows collapsed too. */
+  #issues { background: var(--card); border-left: 3px solid var(--orange); border-radius: 8px;
+    margin: 10px 0; padding: 4px 12px; font-size: 14px; }
+  #issues summary { cursor: pointer; padding: 6px 0; }
+  #issues .severe summary { color: var(--red); }
+  #issues p { margin: 0 0 8px; color: var(--sub); white-space: pre-line; overflow-wrap: anywhere; }
+  body.embed-mode #issues { display: none; }
   #osupdate { font-size: 11px; color: var(--blue); margin-top: 1px; }
   .hinfo { flex: 1; }
   #conn { font-size: 13px; color: var(--sub); padding: 6px 10px; }
@@ -489,6 +496,7 @@
       <button id="advanced-btn" onclick="toggleAdvanced()">Advanced</button>
     </div>
   </div>
+  <div id="issues" hidden></div>
   <div id="embed-bar">
     <span id="embed-label"></span>
     <button id="embed-open" onclick="popEmbedOut()">⤴  Open</button>
@@ -569,7 +577,7 @@ const svcStatusWord = sv =>
   : sv.update ? 'update available' : (sv.badge > 0 ? sv.badge + ' queued' : 'running');
 const nasStatusWord = nas =>
   (nas.state === 'green' ? 'online' : nas.state === 'orange' ? 'degraded'
-   : nas.state === 'grey' ? 'idle' : 'offline') + (nas.update ? ', update available' : '');
+   : nas.state === 'grey' ? 'idle' : 'offline') + (nas.issue ? ', ' + nas.issue : '') + (nas.update ? ', update available' : '');
 
 const DASHBOARD_VERSION = "__DASHBOARD_VERSION__";
 let token = localStorage.getItem("token") || "";
@@ -885,8 +893,9 @@ function render(s) {
     // `nasupd` class adds the blue update pill — so an update shows on any base.
     const health = nas.state === "green" ? "ok" : nas.state === "orange" ? "warn" : nas.state === "grey" ? "idle" : "bad";
     const cls = health + (nas.update ? " nasupd" : "");
-    const tip = nas.url ? ` title="${escHtml(nas.url)}"` : "";
-    const aria = ` aria-label="${escHtml(nas.label)}, ${nasStatusWord(nas)}"`;
+    const tipText = nas.issue || nas.url;
+    const tip = tipText ? ` title="${escHtml(tipText)}"` : "";
+    const aria = ` aria-label="${escHtml(nas.label)}, ${escHtml(nasStatusWord(nas))}"`;
     if (nas.update && nas.url)
       return `<a href="#" class="${cls}"${aria} onclick="showNASUpdateDialog('${escArg(nas.label)}','${escArg(nas.id)}','${escArg(nas.url)}');return false;">${escHtml(nas.label)}</a>`;
     const active = nas.id === embedId ? ' active-embed' : '';
@@ -894,13 +903,22 @@ function render(s) {
     if (nas.mountable) {
       const mounted = nas.state !== 'grey';
       // Volumes aren't iframe-able, so tag them no-embed to hide them in tab mode.
-      return `<a href="#" class="${cls} no-embed"${aria} onclick="confirmVolume('${escArg(nas.id)}','${escArg(nas.label)}',${mounted});return false;">${escHtml(nas.label)}</a>`;
+      return `<a href="#" class="${cls} no-embed"${aria}${tip} onclick="confirmVolume('${escArg(nas.id)}','${escArg(nas.label)}',${mounted});return false;">${escHtml(nas.label)}</a>`;
     }
     return nas.url
       ? `<a href="#" class="${cls}${active}${noEmb}"${aria} data-id="${nas.id}" onclick="openEmbed('${escArg(nas.url)}','${escArg(nas.label)}','${escArg(nas.id)}',${nas.noEmbed ? 'true' : 'false'});return false;"${tip}>${escHtml(nas.label)}</a>`
       : `<span class="${cls}${noEmb}"${tip}${aria} role="img">${escHtml(nas.label)}</span>`;
   }).join("");
   if (nasEl.innerHTML !== newNasHTML) nasEl.innerHTML = newNasHTML;
+
+  // Rebuilt only when the wording changes, so an opened explanation stays open.
+  const issuesHTML = (s.issues || []).map(i =>
+    `<details class="${i.severe ? 'severe' : ''}"><summary>${escHtml(i.title)}</summary><p>${escHtml(i.detail)}</p></details>`).join("");
+  if ($("issues").dataset.html !== issuesHTML) {
+    $("issues").innerHTML = issuesHTML;
+    $("issues").dataset.html = issuesHTML;
+  }
+  $("issues").hidden = !issuesHTML;
 
   // Friendly empty state when the roster has nothing at all (fresh install
   // before onboarding adds anything).

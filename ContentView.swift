@@ -125,6 +125,7 @@ struct ContentView: View {
     @State private var logFilter = ""
     @State private var tokenCopied = false
     @State private var hoveredLightId: String? = nil
+    @State private var shownIssue: StorageIssue? = nil
     /// Respect the system Reduce Motion setting (streaming arc renders static).
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -547,12 +548,11 @@ struct ContentView: View {
                             let stateWord = nasState == "green" ? "online"
                                 : nasState == "orange" ? "degraded"
                                 : nasState == "grey" ? "idle" : "offline"
-                            // A refused certificate presents as a plain unreachable
-                            // unit, so the light has to name the cause itself —
-                            // otherwise amber reads as "network blip" indefinitely.
-                            let certRefused = runner.nasCertRefused(for: nas.id)
+                            // The light has to name its own cause: every failure
+                            // otherwise looks like the same amber triangle.
+                            let cause = runner.nasCause(for: nas.id)
                             let a11y = "\(nas.label), \(stateWord)"
-                                + (certRefused ? ", certificate refused" : "")
+                                + (cause.map { ", \($0.what)" } ?? "")
                                 + (nasHasUpdate ? ", update available" : "")
                             let pill = Button {
                                 if nasState == "red" {
@@ -560,6 +560,8 @@ struct ContentView: View {
                                 } else if nasHasUpdate,
                                    let item = Runner.items.first(where: { $0.id == "dsm-update" }) {
                                     pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id)
+                                } else if nasState == "orange", let cause {
+                                    shownIssue = runner.storageIssues.first { $0.id == cause.key }
                                 } else if let url = nasURL {
                                     NSWorkspace.shared.open(url)
                                 }
@@ -570,9 +572,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .onHover { hoveredLightId = $0 ? nas.id : nil }
-                            .help(certRefused
-                                  ? "Certificate refused — \(nas.label) is presenting a different TLS key, so its health check is blocked. Review it in Settings → Services → Certificates."
-                                  : nas.openURL)
+                            .help(cause.map { "\($0.what)\n\n\($0.fix)" } ?? nas.openURL)
                             .contextMenu {
                                 if let url = nasURL {
                                     Button("Open \(nas.label)") { NSWorkspace.shared.open(url) }
@@ -603,7 +603,7 @@ struct ContentView: View {
                             let volState = runner.volumeHealth[vol.id] ?? "grey"
                             let mounted = ["green", "orange"].contains(volState)
                             let stateWord = volState == "green" ? "mounted"
-                                : volState == "orange" ? "mounted, above disk threshold"
+                                : volState == "orange" ? "mounted, " + (runner.volumeCause(for: vol.id)?.what ?? "warning")
                                 : "not mounted"
                             Button {
                                 confirmAction = ConfirmAction(id: vol.id, label: vol.label, kind: .localVolume, mounted: mounted)
@@ -619,6 +619,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .onHover { hoveredLightId = $0 ? vol.id : nil }
+                            .help(runner.volumeCause(for: vol.id).map { "\($0.what)\n\n\($0.fix)" } ?? vol.mountPoint)
                             .contextMenu {
                                 Button(mounted ? "Unmount\u{2026}" : "Mount\u{2026}") {
                                     confirmAction = ConfirmAction(id: vol.id, label: vol.label, kind: .localVolume, mounted: mounted)
@@ -679,7 +680,9 @@ struct ContentView: View {
                 .frame(maxHeight: .infinity)
 
                 // Bottom-right: log tabs + filter + scroll
+                let issues = runner.storageIssues
                 VStack(alignment: .leading, spacing: 4) {
+                    if !issues.isEmpty { issueBanner(issues) }
                     // Dropdown log selector (like the web). The "Latest" entry names the
                     // log it currently resolves to (e.g. "Latest: sonarr.txt").
                     HStack(spacing: 6) {
@@ -712,7 +715,9 @@ struct ContentView: View {
                                 .padding(6)
                                 .id("logText")
                         }
-                        .frame(height: 204)
+                        // The window is pinned to a fixed size, so the banner takes
+                        // its height (plus the stack spacing) from the log.
+                        .frame(height: issues.isEmpty ? 204 : 204 - Self.issueRowHeight * CGFloat(min(issues.count, 3)) - 4)
                         .background(Color(nsColor: .textBackgroundColor))
                         .cornerRadius(6)
                         .onAppear { proxy.scrollTo("logText", anchor: .bottom) }
@@ -725,6 +730,49 @@ struct ContentView: View {
             .padding(.top, 16)
             .padding(.bottom, 12)
 
+    }
+
+    private static let issueRowHeight: CGFloat = 24
+
+    /// Says in words why a storage light isn't green. Each line opens the full
+    /// explanation. Capped at three rows, with a scroll for the rare rest.
+    private func issueBanner(_ issues: [StorageIssue]) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(issues) { issue in
+                    Button { shownIssue = issue } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: issue.severe ? "xmark.square.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(issue.severe ? .red : .orange)
+                            Text(issue.title).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Text("How to fix").foregroundStyle(.blue).fixedSize()
+                        }
+                        .font(.caption)
+                        .padding(.horizontal, 6)
+                        .frame(height: Self.issueRowHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(issue.title)
+                    .accessibilityLabel("\(issue.title). How to fix")
+                }
+            }
+        }
+        .frame(height: Self.issueRowHeight * CGFloat(min(issues.count, 3)))
+        .background(Color.orange.opacity(0.12))
+        .cornerRadius(6)
+        .alert(shownIssue?.title ?? "", isPresented: Binding(
+            get: { shownIssue != nil },
+            set: { if !$0 { shownIssue = nil } }
+        ), presenting: shownIssue) { issue in
+            if issue.action == .mount, let item = Runner.items.first(where: { $0.id == "mount" }) {
+                Button("Run NAS Refresh") { runner.run(item) }
+            }
+            Button("OK", role: .cancel) {}
+        } message: { issue in
+            Text(issue.detail)
+        }
     }
 
     /// Carry out a confirmed restart/remount. A method rather than an inline

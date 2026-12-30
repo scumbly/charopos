@@ -33,6 +33,16 @@ struct RemoteNASUnit: Identifiable, Equatable {
     var update: Bool = false   // DSM update pending (independent of health)
     let url: String?    // nil for volume lights that have no web UI
     var mountable: Bool = false   // local volume — tapping toggles mount/unmount
+    var issue: String = ""        // why it isn't green ("" when it is, or on older servers)
+}
+
+/// One storage problem, worded by the server.
+struct RemoteIssue: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let detail: String
+    let severe: Bool
+    let canMount: Bool
 }
 
 @MainActor
@@ -68,6 +78,7 @@ final class RemoteModel: ObservableObject {
     }
     @Published var anyScriptRunning = false
     @Published var nasUnits: [RemoteNASUnit] = []
+    @Published var issues: [RemoteIssue] = []
     @Published var serverVersion = ""
     @Published var osUpdate = false   // host has a pending macOS update (shown under the version)
     @Published var availableLogs: Set<String> = []   // new-service log ids the server found (payload)
@@ -191,7 +202,14 @@ final class RemoteModel: ObservableObject {
                                          state: d["state"] as? String ?? "red",
                                          update: d["update"] as? Bool ?? false,
                                          url: d["url"] as? String,
-                                         mountable: d["mountable"] as? Bool ?? false)
+                                         mountable: d["mountable"] as? Bool ?? false,
+                                         issue: d["issue"] as? String ?? "")
+                }
+                self.issues = (json["issues"] as? [[String: Any]] ?? []).compactMap { d in
+                    guard let id = d["id"] as? String, let title = d["title"] as? String else { return nil }
+                    return RemoteIssue(id: id, title: title, detail: d["detail"] as? String ?? "",
+                                       severe: d["severe"] as? Bool ?? false,
+                                       canMount: d["action"] as? String == "mount")
                 }
                 self.serverVersion = json["version"] as? String ?? ""
                 self.osUpdate = json["osUpdate"] as? Bool ?? false
@@ -432,6 +450,7 @@ struct RemoteContentView: View {
     @State private var hoveredLightId: String? = nil
     @State private var pendingUpdate: RemoteUpdateAction? = nil
     @State private var pendingVolume: RemoteNASUnit? = nil
+    @State private var shownIssue: RemoteIssue? = nil
     /// Respect the system Reduce Motion setting (streaming arc renders static).
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -711,7 +730,7 @@ struct RemoteContentView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .onHover { hoveredLightId = $0 ? nas.id : nil }
-                                    .help(nas.url ?? "")
+                                    .help(lightsConnected && !nas.issue.isEmpty ? nas.issue : nas.url ?? "")
                                     .contextMenu {
                                         if let url = nasURL {
                                             Button("Open \(nas.label)") { NSWorkspace.shared.open(url) }
@@ -726,7 +745,7 @@ struct RemoteContentView: View {
                                             Button(nas.state == "grey" ? "Mount\u{2026}" : "Unmount\u{2026}") { pendingVolume = nas }
                                         }
                                     }
-                                    .accessibilityLabel("\(nas.label), \(nasWord)" + (nasHasUpdate ? ", update available" : ""))
+                                    .accessibilityLabel("\(nas.label), \(nasWord)" + (lightsConnected && !nas.issue.isEmpty ? ", \(nas.issue)" : "") + (nasHasUpdate ? ", update available" : ""))
                                     if let url = nasURL { pill.draggable(url) } else { pill }
                                 }
                             }
@@ -784,6 +803,7 @@ struct RemoteContentView: View {
 
                     // Bottom-right: log dropdown + filter + scroll
                     VStack(alignment: .leading, spacing: 4) {
+                        if !model.issues.isEmpty { issueBanner(model.issues) }
                         // Dropdown log selector (like the web). The "Latest" entry names
                         // the log it currently resolves to (e.g. "Latest: sonarr.txt").
                         Picker("", selection: $model.logChoice) {
@@ -817,7 +837,8 @@ struct RemoteContentView: View {
                                     .padding(6)
                                     .id("logText")
                             }
-                            .frame(height: 170)
+                            // Fixed-size window: the banner takes its height from the log.
+                            .frame(height: model.issues.isEmpty ? 170 : 170 - Self.issueRowHeight * CGFloat(min(model.issues.count, 3)) - 4)
                             .background(Color(nsColor: .textBackgroundColor))
                             .cornerRadius(6)
                             .onAppear { DispatchQueue.main.async { proxy.scrollTo("logText", anchor: .bottom) } }
@@ -921,6 +942,48 @@ struct RemoteContentView: View {
             .frame(width: 44)   // v4.77: snug slot (was 56) — trims slack right of the round button
             .accessibilityLabel(label)
             .help(label)
+    }
+
+    private static let issueRowHeight: CGFloat = 24
+
+    /// Mirrors the server app's banner: why a storage light isn't green.
+    private func issueBanner(_ issues: [RemoteIssue]) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(issues) { issue in
+                    Button { shownIssue = issue } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: issue.severe ? "xmark.square.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(issue.severe ? .red : .orange)
+                            Text(issue.title).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Text("How to fix").foregroundStyle(.blue).fixedSize()
+                        }
+                        .font(.caption)
+                        .padding(.horizontal, 6)
+                        .frame(height: Self.issueRowHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(issue.title)
+                    .accessibilityLabel("\(issue.title). How to fix")
+                }
+            }
+        }
+        .frame(height: Self.issueRowHeight * CGFloat(min(issues.count, 3)))
+        .background(Color.orange.opacity(0.12))
+        .cornerRadius(6)
+        .alert(shownIssue?.title ?? "", isPresented: Binding(
+            get: { shownIssue != nil },
+            set: { if !$0 { shownIssue = nil } }
+        ), presenting: shownIssue) { issue in
+            if issue.canMount {
+                Button("Run NAS Refresh") { model.send("/run/mount") }
+            }
+            Button("OK", role: .cancel) {}
+        } message: { issue in
+            Text("On the server: " + issue.detail)
+        }
     }
 
     @ViewBuilder
