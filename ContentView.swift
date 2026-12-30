@@ -154,6 +154,7 @@ struct ContentView: View {
             runner.startPolling()
             runner.startAPI()
         }
+        .background(issueAlertHost)
         .alert(confirmAction?.alertTitle ?? "", isPresented: Binding(
             get: { confirmAction != nil },
             set: { if !$0 { confirmAction = nil } }
@@ -751,6 +752,29 @@ struct ContentView: View {
 
     }
 
+    /// Shows `shownIssue`. Lives on the window, not the banner: package lists open
+    /// when nothing is wrong, and then there is no banner to present from.
+    private var issueAlertHost: some View {
+        Color.clear
+        .alert(shownIssue?.title ?? "", isPresented: Binding(
+            get: { shownIssue != nil },
+            set: { if !$0 { shownIssue = nil } }
+        ), presenting: shownIssue) { issue in
+            if issue.action != .none {
+                Button(issue.action.label) { runner.perform(issue) }
+            }
+            if let url = URL(string: issue.openURL), !issue.openURL.isEmpty {
+                Button(issue.openLabel) { NSWorkspace.shared.open(url) }
+            }
+            if let url = URL(string: issue.link), !issue.link.isEmpty {
+                Button("Help Page") { NSWorkspace.shared.open(url) }
+            }
+            Button("OK", role: .cancel) {}
+        } message: { issue in
+            Text(issue.detail)
+        }
+    }
+
     private static let issueRowHeight: CGFloat = 24
 
     /// Open the explanation for the issue a light belongs to.
@@ -791,23 +815,6 @@ struct ContentView: View {
         .frame(height: Self.issueBannerHeight(issues.count))
         .background(Color.orange.opacity(0.12))
         .cornerRadius(6)
-        .alert(shownIssue?.title ?? "", isPresented: Binding(
-            get: { shownIssue != nil },
-            set: { if !$0 { shownIssue = nil } }
-        ), presenting: shownIssue) { issue in
-            if issue.action != .none {
-                Button(issue.action.label) { runner.perform(issue) }
-            }
-            if let url = URL(string: issue.openURL), !issue.openURL.isEmpty {
-                Button(issue.openLabel) { NSWorkspace.shared.open(url) }
-            }
-            if let url = URL(string: issue.link), !issue.link.isEmpty {
-                Button("Help Page") { NSWorkspace.shared.open(url) }
-            }
-            Button("OK", role: .cancel) {}
-        } message: { issue in
-            Text(issue.detail)
-        }
     }
 
     /// Carry out a confirmed restart/remount. A method rather than an inline

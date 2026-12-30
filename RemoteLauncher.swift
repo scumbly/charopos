@@ -922,6 +922,7 @@ struct RemoteContentView: View {
             tokenField = model.token
             model.startPolling()
         }
+        .background(issueAlertHost)
         .confirmationDialog("Update Available", isPresented: Binding(
             get: { pendingUpdate != nil },
             set: { if !$0 { pendingUpdate = nil } }
@@ -982,6 +983,29 @@ struct RemoteContentView: View {
             .help(label)
     }
 
+    /// Shows `shownIssue`. Lives on the window, not the banner: package lists open
+    /// when nothing is wrong, and then there is no banner to present from.
+    private var issueAlertHost: some View {
+        Color.clear
+        .alert(shownIssue?.title ?? "", isPresented: Binding(
+            get: { shownIssue != nil },
+            set: { if !$0 { shownIssue = nil } }
+        ), presenting: shownIssue) { issue in
+            if !issue.runPath.isEmpty {
+                Button(issue.runLabel) { model.send(issue.runPath) }
+            }
+            if let url = URL(string: issue.openURL), !issue.openURL.isEmpty {
+                Button(issue.openLabel) { NSWorkspace.shared.open(url) }
+            }
+            if let url = URL(string: issue.link), !issue.link.isEmpty {
+                Button("Help Page") { NSWorkspace.shared.open(url) }
+            }
+            Button("OK", role: .cancel) {}
+        } message: { issue in
+            Text(issue.id.hasPrefix("packages-") ? issue.detail : "On the server: " + issue.detail)
+        }
+    }
+
     private static let issueRowHeight: CGFloat = 24
 
     private static func issueBannerHeight(_ count: Int) -> CGFloat {
@@ -1015,23 +1039,6 @@ struct RemoteContentView: View {
         .frame(height: Self.issueBannerHeight(issues.count))
         .background(Color.orange.opacity(0.12))
         .cornerRadius(6)
-        .alert(shownIssue?.title ?? "", isPresented: Binding(
-            get: { shownIssue != nil },
-            set: { if !$0 { shownIssue = nil } }
-        ), presenting: shownIssue) { issue in
-            if !issue.runPath.isEmpty {
-                Button(issue.runLabel) { model.send(issue.runPath) }
-            }
-            if let url = URL(string: issue.openURL), !issue.openURL.isEmpty {
-                Button(issue.openLabel) { NSWorkspace.shared.open(url) }
-            }
-            if let url = URL(string: issue.link), !issue.link.isEmpty {
-                Button("Help Page") { NSWorkspace.shared.open(url) }
-            }
-            Button("OK", role: .cancel) {}
-        } message: { issue in
-            Text(issue.id.hasPrefix("packages-") ? issue.detail : "On the server: " + issue.detail)
-        }
     }
 
     @ViewBuilder
