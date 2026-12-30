@@ -297,6 +297,41 @@ struct LightCause: Equatable {
     }
 }
 
+/// A Synology package with a newer version in Package Center.
+struct NASPackageUpdate: Equatable {
+    let name, installed, available: String
+
+    /// Match installed packages against what Package Center offers this unit. Only
+    /// a strictly newer, non-beta version counts: the lists also differ when the
+    /// installed one is newer (a beta, or a manual install).
+    static func find(installed: [[String: Any]], offered: [[String: Any]]) -> [NASPackageUpdate] {
+        var newest: [String: (version: String, name: String)] = [:]
+        for p in offered where p["beta"] as? Bool != true {
+            guard let id = p["id"] as? String, let v = p["version"] as? String else { continue }
+            if let seen = newest[id], !isNewer(v, than: seen.version) { continue }
+            newest[id] = (v, p["dname"] as? String ?? "")
+        }
+        return installed.compactMap { p -> NASPackageUpdate? in
+            guard let id = p["id"] as? String, let have = p["version"] as? String,
+                  let offer = newest[id], isNewer(offer.version, than: have) else { return nil }
+            let name = offer.name.isEmpty ? (p["name"] as? String ?? id) : offer.name
+            return NASPackageUpdate(name: name, installed: have, available: offer.version)
+        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// "4.0.4-27894" vs "4.0.3-27892": number by number. Unparseable → not newer.
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        func numbers(_ s: String) -> [Int] { s.split { !$0.isASCII || !$0.isNumber }.compactMap { Int($0) } }
+        let x = numbers(a), y = numbers(b)
+        guard !x.isEmpty, !y.isEmpty else { return false }
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+}
+
 /// One line of the "what's wrong" banner: a cause plus everything it affects.
 struct LightIssue: Identifiable, Equatable {
     let id: String

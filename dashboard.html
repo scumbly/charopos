@@ -461,6 +461,7 @@
 <div id="updatedialog" onclick="if(event.target===this)closeUpdateDialog()">
   <div id="updatedialogcontent">
     <div id="updatedialogtitle"></div>
+    <div id="updatedialogtext" style="white-space:pre-line;overflow-wrap:anywhere;margin:0 0 14px;font-size:13px;color:var(--sub);max-height:45vh;overflow-y:auto" hidden></div>
     <div id="updatedialogbtns">
       <button class="wide" id="updatedialog-run">Run Update</button>
       <button class="wide" id="updatedialog-single" hidden></button>
@@ -579,7 +580,7 @@ const svcStatusWord = sv =>
   : sv.update ? 'update available' : (sv.badge > 0 ? sv.badge + ' queued' : 'running');
 const nasStatusWord = nas =>
   (nas.state === 'green' ? 'online' : nas.state === 'orange' ? 'degraded'
-   : nas.state === 'grey' ? 'idle' : 'offline') + (nas.issue ? ', ' + nas.issue : '') + (nas.update ? ', update available' : '');
+   : nas.state === 'grey' ? 'idle' : 'offline') + (nas.issue ? ', ' + nas.issue : '') + (nas.update ? ', update available' : '') + (nas.packagesTitle ? ', package updates available' : '');
 
 const DASHBOARD_VERSION = "__DASHBOARD_VERSION__";
 let token = localStorage.getItem("token") || "";
@@ -892,16 +893,19 @@ function render(s) {
   while (lc.children.length > newServices.length) lc.removeChild(lc.lastChild);
 
   const nasEl = $("naslights");
+  nasPackageInfo = Object.fromEntries((s.nasUnits || []).filter(n => n.packagesTitle).map(n => [n.id, n]));
   const newNasHTML = (s.nasUnits || []).map(nas => {
     // Health and update are independent: the health class colors the dot, the
     // `nasupd` class adds the blue update pill — so an update shows on any base.
     const health = nas.state === "green" ? "ok" : nas.state === "orange" ? "warn" : nas.state === "grey" ? "idle" : "bad";
-    const cls = health + (nas.update ? " nasupd" : "");
-    const tipText = nas.issue || nas.url;
+    const cls = health + (nas.update || nas.packagesTitle ? " nasupd" : "");
+    const tipText = nas.issue || nas.packagesTitle || nas.url;
     const tip = tipText ? ` title="${escHtml(tipText)}"` : "";
     const aria = ` aria-label="${escHtml(nas.label)}, ${escHtml(nasStatusWord(nas))}"`;
     if (nas.update && nas.url)
       return `<a href="#" class="${cls}"${aria} onclick="showNASUpdateDialog('${escArg(nas.label)}','${escArg(nas.id)}','${escArg(nas.url)}');return false;">${escHtml(nas.label)}</a>`;
+    if (nas.packagesTitle)
+      return `<a href="#" class="${cls}"${aria}${tip} onclick="showPackagesDialog('${escArg(nas.id)}');return false;">${escHtml(nas.label)}</a>`;
     const active = nas.id === embedId ? ' active-embed' : '';
     const noEmb = nas.noEmbed ? ' no-embed' : '';
     if (nas.mountable) {
@@ -1090,6 +1094,7 @@ function showNASUpdateDialog(label, nasId, url) {
   $('updatedialogtitle').textContent = label + ' — DSM update available';
   const runBtn = $('updatedialog-run');
   runBtn.textContent = 'Update All DSMs';
+  runBtn.hidden = false;
   runBtn.onclick = () => { closeUpdateDialog(); act('POST', '/run/dsm-update'); };
   const singleBtn = $('updatedialog-single');
   singleBtn.textContent = 'Update ' + label;
@@ -1105,7 +1110,23 @@ function showNASUpdateDialog(label, nasId, url) {
   }
   $('updatedialog').style.display = 'flex';
 }
-function closeUpdateDialog() { $('updatedialog').style.display = 'none'; }
+// Package Center updates: informational. Never offers the DSM upgrade buttons.
+let nasPackageInfo = {};
+function showPackagesDialog(id) {
+  const nas = nasPackageInfo[id];
+  if (!nas) return;
+  $('updatedialogtitle').textContent = nas.packagesTitle;
+  $('updatedialogtext').textContent = nas.packagesDetail;
+  $('updatedialogtext').hidden = false;
+  $('updatedialog-run').hidden = true;
+  $('updatedialog-single').hidden = true;
+  const openBtn = $('updatedialog-open');
+  openBtn.hidden = !nas.url;
+  openBtn.textContent = 'Open ' + nas.label;
+  openBtn.onclick = () => { closeUpdateDialog(); window.open(nas.url, '_blank'); };
+  $('updatedialog').style.display = 'flex';
+}
+function closeUpdateDialog() { $('updatedialog').style.display = 'none'; $('updatedialogtext').hidden = true; }
 
 // Generic service ids whose web UI blocks iframe embedding — open in a new tab.
 // qbittorrent ships clickjacking protection (X-Frame-Options/CSP) that blocks

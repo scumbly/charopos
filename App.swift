@@ -424,7 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             || runner.cloudKeyUpdateAvailable
             || runner.plexUpdateAvailable
             || runner.piholeUpdateAvailable
-            || runner.nasUnits.contains { runner.nasHasUpdate(for: $0.id) }
+            || runner.nasUnits.contains { runner.nasHasUpdate(for: $0.id) || runner.packageInfo(for: $0) != nil }
             || (runner.overseerrPendingCount ?? 0) > 0
             || (runner.qbitDownloadCount ?? 0) > 0
             || runner.overseerrUpdateAvailable

@@ -554,7 +554,8 @@ struct ContentView: View {
                         // name and wrapping at the quadrant edge — like the web view.
                         FlowLayout(spacing: 16, lineSpacing: 6, justified: true) {
                         ForEach(runner.nasUnits, id: \.id) { nas in
-                            let nasHasUpdate = runner.nasHasUpdate(for: nas.id)
+                            let nasHasUpdate = runner.nasHasUpdate(for: nas.id)   // DSM itself
+                            let packages = runner.packageInfo(for: nas)
                             let nasState = runner.nasHealthState(for: nas.id)
                             let nasURL = nas.openURL.isEmpty ? nil : URL(string: nas.openURL)
                             let stateWord = nasState == "green" ? "online"
@@ -566,6 +567,7 @@ struct ContentView: View {
                             let a11y = "\(nas.label), \(stateWord)"
                                 + (cause.map { ", \($0.what)" } ?? "")
                                 + (nasHasUpdate ? ", update available" : "")
+                                + (packages == nil ? "" : ", package updates available")
                             let pill = Button {
                                 if nasState == "red" {
                                     confirmAction = ConfirmAction(id: nas.id, label: nas.label, kind: .nas)
@@ -574,18 +576,23 @@ struct ContentView: View {
                                     pendingUpdate = UpdateAction(id: nas.id, label: nas.label, url: nas.openURL, scriptItem: item, nasId: nas.id)
                                 } else if nasState == "orange", let cause {
                                     showIssue(cause)
+                                } else if let packages {
+                                    shownIssue = packages
                                 } else if let url = nasURL {
                                     NSWorkspace.shared.open(url)
                                 }
                             } label: {
                                 nasPillLabel(label: nas.label, state: nasState,
-                                             hasUpdate: nasHasUpdate,
+                                             hasUpdate: nasHasUpdate || packages != nil,
                                              hovered: hoveredLightId == nas.id)
                             }
                             .buttonStyle(.plain)
                             .onHover { hoveredLightId = $0 ? nas.id : nil }
-                            .help(cause.map { "\($0.what)\n\n\($0.fix)" } ?? nas.openURL)
+                            .help(cause.map { "\($0.what)\n\n\($0.fix)" } ?? packages.map { "\($0.title)\n\n\($0.detail)" } ?? nas.openURL)
                             .contextMenu {
+                                if let packages {
+                                    Button("Package Updates\u{2026}") { shownIssue = packages }
+                                }
                                 if let url = nasURL {
                                     Button("Open \(nas.label)") { NSWorkspace.shared.open(url) }
                                     Button("Copy URL") { Self.copyToPasteboard(nas.openURL) }

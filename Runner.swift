@@ -584,6 +584,11 @@ final class Runner: ObservableObject {
     private var plexTokenWaiters: [(String) -> Void] = []
     /// Pi-hole ad blocking: on, off, or nil while unknown (offline, no password).
     @Published var piholeBlocking: Bool? = nil
+    /// Package Center updates per NAS unit. Kept apart from DSM's own update
+    /// (`nasHasUpdate`), which has a Run button that upgrades and reboots the unit.
+    @Published var nasPackages: [String: [NASPackageUpdate]] = [:]
+    private var nasPackagesNext: [String: Date] = [:]
+    private var nasPackagesFailed: Set<String> = []
     /// Set by the app delegate, which owns the Settings window.
     var openSettingsHandler: (() -> Void)?
 
@@ -1339,6 +1344,7 @@ final class Runner: ObservableObject {
     /// CloudKey/PiHole update flags self-restore via their own polling. Called at
     /// launch, hourly, and after leaving UI Preview (which wipes the flags).
     private func refreshUpdateChecks() {
+        nasPackagesNext = [:]   // the next DSM poll picks this up, reusing its session
         refreshArrApiVersions()
         checkArrUpdates()
         checkSABUpdate()
@@ -2129,6 +2135,7 @@ final class Runner: ObservableObject {
         prowlNotifiedAt.keys.filter { !liveDiskIDs.contains($0) }.forEach { prowlNotifiedAt.removeValue(forKey: $0) }
 
         nasLoginCauses.keys.filter { !liveNASIDs.contains($0) }.forEach { nasLoginCauses.removeValue(forKey: $0) }
+        nasPackages.keys.filter { !liveNASIDs.contains($0) }.forEach { nasPackages.removeValue(forKey: $0) }
         resetSignInsIfChanged()
 
         hideDockIcon = (json["hideDockIcon"] as? String) == "true"
@@ -2149,7 +2156,7 @@ final class Runner: ObservableObject {
         loadedCredentials = current
         piholeSID = nil; piholeNextAuth = .distantPast; piholeBlocking = nil
         qbitSID = nil; qbitNextAuth = .distantPast
-        synoSessions = [:]; synoNextAuth = [:]; nasLoginCauses = [:]
+        synoSessions = [:]; synoNextAuth = [:]; nasLoginCauses = [:]; nasPackagesNext = [:]
         // Every warning comes from a credentialed check; the next poll restates it.
         serviceWarnings = [:]; serviceWarnCauses = [:]; refusedServices = []
         checkTautulliUpdate()   // otherwise hourly
@@ -2363,6 +2370,56 @@ final class Runner: ObservableObject {
         return state == "green" && nasLoginCauses[id] != nil ? "orange" : state
     }
 
+    /// The package list for one unit, in the same form as an explanation. nil = none.
+    func packageInfo(for nas: NASUnit) -> LightIssue? {
+        guard let list = nasPackages[nas.id], !list.isEmpty else { return nil }
+        let lines = list.prefix(12).map { "• \($0.name): \($0.installed) → \($0.available)" }
+        let more = list.count > 12 ? "\n…and \(list.count - 12) more" : ""
+        return LightIssue(id: "packages-\(nas.id)",
+                          title: "\(nas.label): \(list.count) package update\(list.count == 1 ? "" : "s")",
+                          detail: lines.joined(separator: "\n") + more + "\n\nInstall them in DSM → Package Center.",
+                          severe: false, action: .none,
+                          openLabel: nas.openURL.isEmpty ? "" : "Open \(nas.label)", openURL: nas.openURL)
+    }
+
+    /// Ask one unit for its installed packages and what Package Center offers it.
+    /// Hourly, or every 5 minutes while updates are pending so the light clears soon
+    /// after they're installed.
+    private func checkPackages(id: String, baseURL: String, sid: String) {
+        guard !uiPreviewMode, Date() >= nasPackagesNext[id] ?? .distantPast else { return }
+        nasPackagesNext[id] = Date().addingTimeInterval(300)
+        func fetch(_ query: String, _ done: @escaping ([[String: Any]]) -> Void) {
+            guard let url = URL(string: "\(baseURL)/webapi/entry.cgi?\(query)&_sid=\(sid)") else { return }
+            dsmSession.dataTask(with: URLRequest(url: url, timeoutInterval: 30)) { [weak self] data, _, error in
+                let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let packages = (json?["data"] as? [String: Any])?["packages"] as? [[String: Any]]
+                let code = (json?["error"] as? [String: Any])?["code"] as? Int
+                DispatchQueue.main.async {
+                    guard let self, !self.uiPreviewMode else { return }
+                    if let packages { return done(packages) }
+                    // Once per unit until it works again; it retries every 5 minutes.
+                    guard self.nasPackagesFailed.insert(id).inserted else { return }
+                    let label = self.nasUnits.first { $0.id == id }?.label ?? id
+                    let why = code.map { "DSM error \($0)" } ?? (error as? URLError).map { "network error \($0.code.rawValue)" } ?? "unexpected answer"
+                    AppLog.shared.write("NAS \(label): package update check failed — \(why)")
+                }
+            }.resume()
+        }
+        fetch("api=SYNO.Core.Package&version=1&method=list") { installed in
+            fetch("api=SYNO.Core.Package.Server&version=2&method=list&blforcereload=false&blloadothers=false") { offered in
+                guard let label = self.nasUnits.first(where: { $0.id == id })?.label else { return }
+                self.nasPackagesFailed.remove(id)
+                let found = NASPackageUpdate.find(installed: installed, offered: offered)
+                if found != self.nasPackages[id] ?? [] {
+                    AppLog.shared.write(found.isEmpty ? "NAS \(label): packages up to date"
+                        : "Update available: \(label) packages — \(found.map(\.name).joined(separator: ", "))")
+                    self.nasPackages[id] = found
+                }
+                if found.isEmpty { self.nasPackagesNext[id] = Date().addingTimeInterval(3600) }
+            }
+        }
+    }
+
     /// Whether the unit has a DSM update pending — independent of its health
     /// color, so an update still surfaces on a degraded (orange/red) unit.
     func nasHasUpdate(for id: String) -> Bool {
@@ -2404,7 +2461,10 @@ final class Runner: ObservableObject {
                 let upgrade = d["upgrade_ready"]     as? Bool ?? false
                 let alertState = crashed ? "crashed" : (upgrade ? "upgrade" : "ok")
                 print("[DSM:\(id)] is_system_crashed=\(crashed) upgrade_ready=\(upgrade) → \(alertState)")
-                DispatchQueue.main.async { self.nasAlertState[id] = alertState }
+                DispatchQueue.main.async {
+                    self.nasAlertState[id] = alertState
+                    self.checkPackages(id: id, baseURL: baseURL, sid: sid)
+                }
             }.resume()
         }
 
@@ -2557,6 +2617,8 @@ final class Runner: ObservableObject {
         if cloudKeyUpdateAvailable  { pending.append("UniFi") }
         if piholeUpdateAvailable    { pending.append("PiHole") }
         if dsmUpdateAvailable       { pending.append("DSM") }
+        let packaged = nasUnits.filter { !(nasPackages[$0.id] ?? []).isEmpty }.map(\.label)
+        if !packaged.isEmpty        { pending.append("NAS packages (\(packaged.joined(separator: ", ")))") }
         if pendingOSUpdates         { pending.append("macOS") }
         guard !pending.isEmpty else { return }
         lastUpdateAlertDate = now
@@ -4287,7 +4349,7 @@ final class Runner: ObservableObject {
         nasAlertState = [:]
         volumeHealth  = [:]
         serviceDownCauses = [:]; serviceWarnCauses = [:]
-        refusedServices = []; nasLoginCauses = [:]; piholeBlocking = nil
+        refusedServices = []; nasLoginCauses = [:]; piholeBlocking = nil; nasPackages = [:]
         certMismatchHosts = []
         storageCauses = [:]
         // Health/queue/NAS/volume state restores on the next 2s/10s pollAll, but the
@@ -4305,7 +4367,7 @@ final class Runner: ObservableObject {
         serviceHealth = Dictionary(services.map { ($0.id, true) }, uniquingKeysWith: { a, _ in a })
         serviceWarnings = [:]
         serviceDownCauses = [:]; serviceWarnCauses = [:]
-        refusedServices = []; nasLoginCauses = [:]; piholeBlocking = nil
+        refusedServices = []; nasLoginCauses = [:]; piholeBlocking = nil; nasPackages = [:]
         sabQueueCount = nil; sonarrQueueCount = nil; radarrQueueCount = nil; lidarrQueueCount = nil
         plexStreamCount = nil
         sabUpdateAvailable = false; cloudKeyUpdateAvailable = false
@@ -4357,6 +4419,9 @@ final class Runner: ObservableObject {
             sabUpdateAvailable = true; cloudKeyUpdateAvailable = true
             plexUpdateAvailable = true; piholeUpdateAvailable = true
             if let n = nid(0) { nasAlertState[n] = "upgrade" }
+            if let n = nid(1) {
+                nasPackages[n] = [NASPackageUpdate(name: "Example Package", installed: "1.0.0-0100", available: "1.1.0-0110")]
+            }
         case 3:  // Streaming — all clear + Plex playing (overall "Streaming")
             plexStreamCount = 3
         default: // All Clear — baseline (overall green)
@@ -4661,7 +4726,11 @@ final class Runner: ObservableObject {
         let nasData: [[String: Any]] = nasUnits.map { nas in
             // Health and update are independent: `state` is the health color,
             // `update` flags a pending DSM update (so it can show over any base).
+            // Package updates are separate fields on purpose: clients answer `update`
+            // by offering the DSM upgrade, which reboots the unit.
             ["id": nas.id, "label": nas.label,
+             "packagesTitle": packageInfo(for: nas)?.title ?? "",
+             "packagesDetail": packageInfo(for: nas)?.detail ?? "",
              "state": nasHealthState(for: nas.id),
              "issue": nasCause(for: nas.id)?.what ?? "",
              "update": nasHasUpdate(for: nas.id),

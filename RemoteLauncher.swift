@@ -35,6 +35,16 @@ struct RemoteNASUnit: Identifiable, Equatable {
     let url: String?    // nil for volume lights that have no web UI
     var mountable: Bool = false   // local volume — tapping toggles mount/unmount
     var issue: String = ""        // why it isn't green ("" when it is, or on older servers)
+    var packagesTitle: String = ""    // Package Center updates, worded by the server ("" = none)
+    var packagesDetail: String = ""
+
+    /// The package list in the form the explanation dialog shows.
+    var packages: RemoteIssue? {
+        guard !packagesTitle.isEmpty else { return nil }
+        let link = url ?? ""
+        return RemoteIssue(id: "packages-\(id)", title: packagesTitle, detail: packagesDetail, severe: false, link: "",
+                           openLabel: link.isEmpty ? "" : "Open \(label)", openURL: link, runLabel: "", runPath: "")
+    }
 }
 
 /// One line of the "what's wrong" banner, worded by the server.
@@ -209,7 +219,9 @@ final class RemoteModel: ObservableObject {
                                          update: d["update"] as? Bool ?? false,
                                          url: d["url"] as? String,
                                          mountable: d["mountable"] as? Bool ?? false,
-                                         issue: d["issue"] as? String ?? "")
+                                         issue: d["issue"] as? String ?? "",
+                                         packagesTitle: d["packagesTitle"] as? String ?? "",
+                                         packagesDetail: d["packagesDetail"] as? String ?? "")
                 }
                 self.issues = (json["issues"] as? [[String: Any]] ?? []).compactMap { d in
                     guard let id = d["id"] as? String, let title = d["title"] as? String else { return nil }
@@ -681,7 +693,12 @@ struct RemoteContentView: View {
                             // Drives flow inline, each pill sized to its name (like the web view).
                             FlowLayout(spacing: 16, lineSpacing: 6, justified: true) {
                                 ForEach(model.nasUnits) { nas in
-                                    let nasHasUpdate = lightsConnected && nas.update
+                                    let nasHasUpdate = lightsConnected && nas.update   // DSM itself
+                                    let packages = lightsConnected ? nas.packages : nil
+                                    let blue = nasHasUpdate || packages != nil
+                                    let a11yIssue: String = lightsConnected && !nas.issue.isEmpty ? ", \(nas.issue)" : ""
+                                    let a11yUpdate: String = (nasHasUpdate ? ", update available" : "")
+                                        + (packages == nil ? "" : ", package updates available")
                                     // Dot shows the unit's health color; the blue pill signals the
                                     // update independently, so an update can show on any base color.
                                     let nasColor: Color = lightsConnected ? nasStateColor(nas.state) : .secondary
@@ -691,11 +708,14 @@ struct RemoteContentView: View {
                                         : nas.state == "grey" ? (nas.mountable ? "not mounted" : "idle")
                                         : "offline"
                                     let nasURL = nas.url.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+                                    let a11y: String = "\(nas.label), \(nasWord)" + a11yIssue + a11yUpdate
                                     let pill = Button {
                                         if nasHasUpdate {
                                             pendingUpdate = RemoteUpdateAction(id: nas.id, label: nas.label, url: nas.url, runPath: "/run/dsm-update", singleRunPath: "/run/dsm-update-single/\(nas.id)")
                                         } else if nas.mountable, lightsConnected {
                                             pendingVolume = nas
+                                        } else if let packages {
+                                            shownIssue = packages
                                         } else if let url = nasURL {
                                             NSWorkspace.shared.open(url)
                                         }
@@ -719,7 +739,7 @@ struct RemoteContentView: View {
                                                 RoundedRectangle(cornerRadius: 1)
                                                     .fill(nasColor)
                                                     .frame(width: 8, height: 8)
-                                                if nasHasUpdate {
+                                                if blue {
                                                     RoundedRectangle(cornerRadius: 1).stroke(Color.white, lineWidth: 1.5)
                                                         .frame(width: 8, height: 8)
                                                 }
@@ -728,15 +748,15 @@ struct RemoteContentView: View {
                                         .frame(width: 10, height: 10)
                                         Text(nas.label)
                                             .font(.system(size: 13))
-                                            .foregroundColor(nasHasUpdate ? .white : .secondary)
+                                            .foregroundColor(blue ? .white : .secondary)
                                             .underline(hoveredLightId == nas.id && (nas.url != nil || (nas.mountable && lightsConnected)))
                                     }
-                                    .padding(nasHasUpdate
+                                    .padding(blue
                                         ? EdgeInsets(top: 2, leading: 5, bottom: 2, trailing: 7)
                                         : EdgeInsets())
                                     .background(
                                         Group {
-                                            if nasHasUpdate {
+                                            if blue {
                                                 RoundedRectangle(cornerRadius: 8).fill(Color.blue)
                                             }
                                         }
@@ -745,8 +765,11 @@ struct RemoteContentView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .onHover { hoveredLightId = $0 ? nas.id : nil }
-                                    .help(lightsConnected && !nas.issue.isEmpty ? nas.issue : nas.url ?? "")
+                                    .help(lightsConnected && !nas.issue.isEmpty ? nas.issue : packages?.title ?? nas.url ?? "")
                                     .contextMenu {
+                                        if let packages {
+                                            Button("Package Updates\u{2026}") { shownIssue = packages }
+                                        }
                                         if let url = nasURL {
                                             Button("Open \(nas.label)") { NSWorkspace.shared.open(url) }
                                             Button("Copy URL") { Self.copyURL(nas.url ?? "") }
@@ -760,7 +783,7 @@ struct RemoteContentView: View {
                                             Button(nas.state == "grey" ? "Mount\u{2026}" : "Unmount\u{2026}") { pendingVolume = nas }
                                         }
                                     }
-                                    .accessibilityLabel("\(nas.label), \(nasWord)" + (lightsConnected && !nas.issue.isEmpty ? ", \(nas.issue)" : "") + (nasHasUpdate ? ", update available" : ""))
+                                    .accessibilityLabel(a11y)
                                     if let url = nasURL { pill.draggable(url) } else { pill }
                                 }
                             }
@@ -1007,7 +1030,7 @@ struct RemoteContentView: View {
             }
             Button("OK", role: .cancel) {}
         } message: { issue in
-            Text("On the server: " + issue.detail)
+            Text(issue.id.hasPrefix("packages-") ? issue.detail : "On the server: " + issue.detail)
         }
     }
 
