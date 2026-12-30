@@ -526,6 +526,7 @@ final class Runner: ObservableObject {
             serviceWarnings.removeValue(forKey: id)
             serviceDownCauses.removeValue(forKey: id)
             serviceWarnCauses.removeValue(forKey: id)
+            refusedServices.remove(id)
             arrUpdatesAvailable.remove(id)
             svcDownPending.removeAll { $0 == id }
             svcDownAlerted.remove(id)
@@ -569,6 +570,12 @@ final class Runner: ObservableObject {
     /// they are kept apart; `serviceCause(for:)` picks the one the light shows.
     @Published var serviceDownCauses: [String: LightCause] = [:]
     @Published var serviceWarnCauses: [String: LightCause] = [:]
+    /// Services currently orange because they refused our credentials.
+    private var refusedServices: Set<String> = []
+    /// NAS units whose DSM sign-in was refused. Turns an otherwise green light orange.
+    @Published var nasLoginCauses: [String: LightCause] = [:]
+    /// Set by the app delegate, which owns the Settings window.
+    var openSettingsHandler: (() -> Void)?
 
     /// Last-seen BSD device identifier per local volume id (e.g. "disk10s1"),
     /// captured while the volume is mounted and persisted across unmount and
@@ -672,6 +679,11 @@ final class Runner: ObservableObject {
 
     private struct SynoSession { let sid: String; let expires: Date }
     private var synoSessions: [String: SynoSession] = [:]
+    /// Earliest next sign-in after a refusal. DSM's auto-block counts failures (10 in
+    /// 5 minutes by default) and would cut this Mac off from the NAS altogether.
+    private var synoNextAuth: [String: Date] = [:]
+    /// The credentials and addresses last loaded, to notice when they change.
+    private var loadedCredentials: [String] = []
 
     /// True while any one-shot script is active (the always-on watcher
     /// is excluded so the progress bar isn't permanently visible).
@@ -1511,7 +1523,12 @@ final class Runner: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: 5)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async {
+                if code == 401 { self?.plexStreamCount = nil; self?.setRefusal(.plexRefused, for: "plex") }
+                if code == 200 { self?.setRefusal(nil, for: "plex") }
+            }
             guard let data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let mc   = json["MediaContainer"] as? [String: Any]
@@ -1536,7 +1553,12 @@ final class Runner: ObservableObject {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             DispatchQueue.main.async {
                 guard let self else { return }
-                if code == 401 || code == 403 { self.overseerrPendingCount = nil; return }
+                if code == 401 || code == 403 {
+                    self.overseerrPendingCount = nil
+                    self.setRefusal(.keyRejected("overseerr", whereToFind: "Overseerr → Settings → General"), for: "overseerr")
+                    return
+                }
+                if code == 200 { self.setRefusal(nil, for: "overseerr") }
                 guard let data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let pending = json["pending"] as? Int
@@ -1571,11 +1593,17 @@ final class Runner: ObservableObject {
         guard isEnabled("tautulli"), !tautulliApiKey.isEmpty else { return }
         guard let base = serviceBase("tautulli"),
               let url = URL(string: "\(base)/api/v2?apikey=\(tautulliApiKey)&cmd=update_check") else { return }
-        healthSession.dataTask(with: URLRequest(url: url)) { [weak self] data, _, _ in
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let response = json["response"] as? [String: Any],
-                  (response["result"] as? String) == "success",
+        healthSession.dataTask(with: URLRequest(url: url)) { [weak self] data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let response = json?["response"] as? [String: Any]
+            let ok = (response?["result"] as? String) == "success"
+            let badKey = !ok && (code == 401 || (response?["message"] as? String ?? "").lowercased().contains("apikey"))
+            DispatchQueue.main.async {
+                if badKey { self?.setRefusal(.keyRejected("tautulli", whereToFind: "Tautulli → Settings → Web Interface"), for: "tautulli") }
+                if ok { self?.setRefusal(nil, for: "tautulli") }
+            }
+            guard ok, let response,
                   let d = response["data"] as? [String: Any],
                   let update = d["update"] as? Bool
             else { return }
@@ -1597,7 +1625,15 @@ final class Runner: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: 5)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(jellyfinApiKey, forHTTPHeaderField: "X-Emby-Token")
-        healthSession.dataTask(with: req) { [weak self] data, _, _ in
+        healthSession.dataTask(with: req) { [weak self] data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async {
+                if code == 401 || code == 403 {
+                    self?.jellyfinStreamCount = nil
+                    self?.setRefusal(.keyRejected("jellyfin", whereToFind: "Jellyfin → Dashboard → API Keys"), for: "jellyfin")
+                }
+                if code == 200 { self?.setRefusal(nil, for: "jellyfin") }
+            }
             guard let data,
                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
             else { return }
@@ -1663,10 +1699,15 @@ final class Runner: ObservableObject {
                 if body == "Ok.", let sid, !sid.isEmpty {
                     self.qbitSID = sid
                     self.qbitNextAuth = .distantPast
+                    self.setRefusal(nil, for: "qbittorrent")
                 } else {
                     self.qbitSID = nil
-                    self.qbitNextAuth = Date().addingTimeInterval(180)
-                    AppLog.shared.write("qBittorrent: auth failed — backing off 3 min")
+                    let refused = LightCause.qbitRefused(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: body)
+                    if let refused { self.setRefusal(refused, for: "qbittorrent"); self.qbitDownloadCount = nil }
+                    // Longer after a refusal: a few failures get this Mac banned.
+                    let wait = refused == nil ? 3 : 15
+                    self.qbitNextAuth = Date().addingTimeInterval(Double(wait) * 60)
+                    AppLog.shared.write("qBittorrent: auth failed — backing off \(wait) min")
                 }
             }
         }.resume()
@@ -1695,6 +1736,8 @@ final class Runner: ObservableObject {
             checkJellyfinSessions()
             pollOverseerr()
             pollQbit()
+            // Normally hourly; while its key is refused, notice the fix promptly.
+            if refusedServices.contains("tautulli") { checkTautulliUpdate() }
             maybeAlertUpdates()
             pollHardwareHealth()
             pollTimeMachine()
@@ -2043,11 +2086,55 @@ final class Runner: ObservableObject {
         let liveDiskIDs = liveNASIDs.union(liveVolIDs)
         prowlNotifiedAt.keys.filter { !liveDiskIDs.contains($0) }.forEach { prowlNotifiedAt.removeValue(forKey: $0) }
 
+        nasLoginCauses.keys.filter { !liveNASIDs.contains($0) }.forEach { nasLoginCauses.removeValue(forKey: $0) }
+        resetSignInsIfChanged()
+
         hideDockIcon = (json["hideDockIcon"] as? String) == "true"
         NSApplication.shared.setActivationPolicy(hideDockIcon ? .accessory : .regular)
         showWindowAtStartup = (json["showWindowAtStartup"] as? String) == "true"
 
         AppLog.shared.write("Config loaded")
+    }
+
+    /// A new key or password deserves an immediate try, and a removed one must not
+    /// leave its complaint behind: drop sessions, waits and refusals.
+    private func resetSignInsIfChanged() {
+        let current = [sabAPIKey, sonarrAPIKey, radarrAPIKey, lidarrAPIKey, prowlarrAPIKey, overseerrApiKey,
+                       tautulliApiKey, jellyfinApiKey, qbitUser, qbitPass, piholePassword, synologyUser, synologyPass,
+                       cloudKeyHost, cloudKeySshKey]
+            + services.map { $0.url ?? "" } + nasUnits.map { $0.id + $0.checkURL }
+        guard current != loadedCredentials else { return }
+        loadedCredentials = current
+        piholeSID = nil; piholeNextAuth = .distantPast
+        qbitSID = nil; qbitNextAuth = .distantPast
+        synoSessions = [:]; synoNextAuth = [:]; nasLoginCauses = [:]
+        // Every warning comes from a credentialed check; the next poll restates it.
+        serviceWarnings = [:]; serviceWarnCauses = [:]; refusedServices = []
+        checkTautulliUpdate()   // otherwise hourly
+    }
+
+    /// Record whether a service accepted our credentials. nil = it did; the caller
+    /// then goes on to set whatever the service itself reports.
+    private func setRefusal(_ cause: LightCause?, for id: String) {
+        guard isEnabled(id), !uiPreviewMode else { return }
+        let label = services.first { $0.id == id }?.label ?? id
+        if let cause {
+            if serviceWarnCauses[id] != cause { AppLog.shared.write("Warning: \(label) — \(cause.what)") }
+            refusedServices.insert(id)
+            serviceWarnings[id] = true
+            setWarnCause(cause, for: id)
+        } else if refusedServices.remove(id) != nil {
+            AppLog.shared.write("\(label): access restored")
+            serviceWarnings[id] = false
+            setWarnCause(nil, for: id)
+        }
+    }
+
+    private func setNASLogin(_ cause: LightCause?, for id: String) {
+        guard !uiPreviewMode, nasLoginCauses[id] != cause else { return }
+        let label = nasUnits.first { $0.id == id }?.label ?? id
+        AppLog.shared.write("NAS \(label): " + (cause.map { "warning — \($0.what)" } ?? "DSM sign-in restored"))
+        nasLoginCauses[id] = cause
     }
 
     // MARK: NAS health
@@ -2151,7 +2238,7 @@ final class Runner: ObservableObject {
                                 fix: "Open DSM and check Storage Manager now. Make sure your backups are current before repairing anything.")
         }
         let state = nasHealth[id]
-        if state == "green" { return nil }
+        if state == "green" { return nasLoginCauses[id] }
         return storageCauses[id] ?? LightCause(key: "pending", what: "waiting for the first status check",
                                                  fix: "Charopos hasn't had a clear answer from this unit yet. This should resolve within about a minute.")
     }
@@ -2214,6 +2301,7 @@ final class Runner: ObservableObject {
     func perform(_ issue: LightIssue) {
         switch issue.action {
         case .none: break
+        case .openSettings: openSettingsHandler?()
         case .mount: if let item = Self.items.first(where: { $0.id == "mount" }) { run(item) }
         // The route is a toggle; the dialog may have sat open since it was true.
         case .resumeDownloads: if downloadsPaused { toggleDownloadsPaused() }
@@ -2228,7 +2316,9 @@ final class Runner: ObservableObject {
     /// The update is reported separately via `nasHasUpdate(for:)` so the status
     /// dot can keep its real health color while a blue pill signals the update.
     func nasHealthState(for id: String) -> String {
-        nasAlertState[id] == "crashed" ? "red" : (nasHealth[id] ?? "red")
+        if nasAlertState[id] == "crashed" { return "red" }
+        let state = nasHealth[id] ?? "red"
+        return state == "green" && nasLoginCauses[id] != nil ? "orange" : state
     }
 
     /// Whether the unit has a DSM update pending — independent of its health
@@ -2282,6 +2372,8 @@ final class Runner: ObservableObject {
             return
         }
 
+        guard Date() >= synoNextAuth[id] ?? .distantPast else { return }
+
         // Authenticate — credentials in query string (DSM API design)
         let enc = { (s: String) in s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s }
         let loginPath = "\(baseURL)/webapi/auth.cgi?api=SYNO.API.Auth&version=3&method=login&account=\(enc(synologyUser))&passwd=\(enc(synologyPass))&session=Charopos&format=sid"
@@ -2295,11 +2387,21 @@ final class Runner: ObservableObject {
             else { print("[DSM:\(id)] login: bad/empty response"); return }
             guard json["success"] as? Bool == true,
                   let sid = (json["data"] as? [String: Any])?["sid"] as? String
-            else { print("[DSM:\(id)] login failed: \(json)"); return }
+            else {
+                let code = (json["error"] as? [String: Any])?["code"] as? Int ?? 0
+                print("[DSM:\(id)] login failed: code \(code)")
+                DispatchQueue.main.async {
+                    self.synoNextAuth[id] = Date().addingTimeInterval(600)
+                    if let cause = LightCause.dsmRefused(code: code) { self.setNASLogin(cause, for: id) }
+                }
+                return
+            }
             print("[DSM:\(id)] login ok, querying status…")
             let session = SynoSession(sid: sid, expires: Date().addingTimeInterval(1800))
             DispatchQueue.main.async {
                 self.synoSessions[id] = session
+                self.synoNextAuth[id] = nil
+                self.setNASLogin(nil, for: id)
                 queryStatus(sid: sid)
             }
         }.resume()
@@ -2533,11 +2635,16 @@ final class Runner: ObservableObject {
         guard isEnabled("sab"), !sabAPIKey.isEmpty, let base = serviceBase("sab"),
               let url = URL(string: "\(base)/api?mode=queue&output=json&apikey=\(sabAPIKey)")
         else { return }
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, error in
-            guard let self, error == nil, let data,
-                  let json  = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        URLSession.shared.dataTask(with: url) { [weak self] data, resp, error in
+            guard let self, error == nil, let data else { return }
+            guard let json  = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let queue = json["queue"] as? [String: Any]
-            else { return }
+            else {
+                let refused = LightCause.sabRefused(status: (resp as? HTTPURLResponse)?.statusCode ?? 0,
+                                                    body: String(decoding: data, as: UTF8.self))
+                if let refused { DispatchQueue.main.async { self.setRefusal(refused, for: "sab") } }
+                return
+            }
             // noofslots_total is a String in older SABnzbd versions, Int in newer ones
             let count: Int
             if let s = queue["noofslots_total"] as? String      { count = Int(s) ?? 0 }
@@ -2553,6 +2660,7 @@ final class Runner: ObservableObject {
             else if let n = queue["have_warnings"] as? Int  { haveWarnings = n }
             else                                             { haveWarnings = 0 }
             DispatchQueue.main.async {
+                self.setRefusal(nil, for: "sab")
                 let warning = paused || haveWarnings > 0
                 if warning != (self.serviceWarnings["sab"] ?? false) {
                     if warning {
@@ -2604,14 +2712,22 @@ final class Runner: ObservableObject {
             req.setValue(c.key, forHTTPHeaderField: "X-Api-Key")
             let id = c.id
             URLSession.shared.dataTask(with: req) { [weak self] data, resp, error in
-                guard let self, error == nil,
-                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 401 || code == 403 {
+                    let app = c.id.capitalized
+                    DispatchQueue.main.async {
+                        self?.setRefusal(.keyRejected(id, whereToFind: "\(app) → Settings → General"), for: id)
+                    }
+                    return
+                }
+                guard let self, error == nil, code == 200,
                       let data,
                       let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
                 else { return }
                 let cause = LightCause.arrHealth(items)
                 let hasIssue = cause != nil
                 DispatchQueue.main.async {
+                    self.setRefusal(nil, for: id)
                     if hasIssue != (self.serviceWarnings[id] ?? false) {
                         let label = self.services.first(where: { $0.id == id })?.label ?? id
                         AppLog.shared.write("Warning: \(label) \(cause.map { "entered warning state — \($0.what)" } ?? "warning cleared")")
@@ -2657,9 +2773,16 @@ final class Runner: ObservableObject {
             ]
             let outPipe = Pipe()
             p.standardOutput = outPipe
-            p.standardError = Pipe()
+            let errPipe = Pipe()
+            p.standardError = errPipe
             guard Runner.timedRun(p, timeout: 10) else { return }
-            guard p.terminationStatus == 0 else { return }
+            guard p.terminationStatus == 0 else {
+                let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                if let refused = LightCause.unifiSSHRefused(err) {
+                    DispatchQueue.main.async { self?.setRefusal(refused, for: "cloudkey") }
+                }
+                return
+            }
             let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(),
                              as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let lines = out.components(separatedBy: .newlines)
@@ -2667,6 +2790,7 @@ final class Runner: ObservableObject {
             let deviceUpdate = (lines.dropFirst().first.flatMap(Int.init) ?? 0) > 0
             let hasUpdate = osUpdate || deviceUpdate
             DispatchQueue.main.async {
+                self?.setRefusal(nil, for: "cloudkey")
                 if hasUpdate && !(self?.cloudKeyUpdateAvailable ?? false) {
                     let what = [osUpdate ? "OS firmware" : nil, deviceUpdate ? "device firmware" : nil]
                         .compactMap { $0 }.joined(separator: " + ")
@@ -3724,12 +3848,14 @@ final class Runner: ObservableObject {
                     self.piholeSID = sid
                     self.piholeSIDExpiry = Date().addingTimeInterval(max(60, validity - 30))
                     self.piholeNextAuth = .distantPast
+                    self.setRefusal(nil, for: "pihole")
                     completion(sid)
                 } else {
                     self.piholeSID = nil
                     // Back off 3 min before the next attempt — long enough for FTL's
                     // rate limit (HTTP 429) or session cap to clear without hammering.
                     self.piholeNextAuth = Date().addingTimeInterval(180)
+                    if let refused = LightCause.piholeRefused(status: code) { self.setRefusal(refused, for: "pihole") }
                     let msg = (session?["message"] as? String) ?? "http \(code)"
                     AppLog.shared.write("PiHole: auth failed — \(msg) (http \(code)); backing off 3 min")
                     completion(nil)
@@ -4071,6 +4197,7 @@ final class Runner: ObservableObject {
         nasAlertState = [:]
         volumeHealth  = [:]
         serviceDownCauses = [:]; serviceWarnCauses = [:]
+        refusedServices = []; nasLoginCauses = [:]
         certMismatchHosts = []
         storageCauses = [:]
         // Health/queue/NAS/volume state restores on the next 2s/10s pollAll, but the
@@ -4088,6 +4215,7 @@ final class Runner: ObservableObject {
         serviceHealth = Dictionary(services.map { ($0.id, true) }, uniquingKeysWith: { a, _ in a })
         serviceWarnings = [:]
         serviceDownCauses = [:]; serviceWarnCauses = [:]
+        refusedServices = []; nasLoginCauses = [:]
         sabQueueCount = nil; sonarrQueueCount = nil; radarrQueueCount = nil; lidarrQueueCount = nil
         plexStreamCount = nil
         sabUpdateAvailable = false; cloudKeyUpdateAvailable = false

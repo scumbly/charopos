@@ -36,23 +36,24 @@ struct LocalVolume: Identifiable {
 /// act on. `key` identifies the cause, so lights failing for the same reason (one
 /// DNS outage takes out every NAS at once) collapse into a single line.
 struct LightCause: Equatable {
-    /// `relaunch` is offered only in the server app; the others are run routes
+    /// `relaunch` and `openSettings` are offered only in the server app; the others are run routes
     /// (`runPath`) that the web and Remote can also trigger.
     enum Action: String {
-        case none, mount, resumeDownloads, relaunch
+        case none, mount, resumeDownloads, relaunch, openSettings
         var label: String {
             switch self {
             case .none: return ""
             case .mount: return "Run NAS Refresh"
             case .resumeDownloads: return "Resume Downloads"
             case .relaunch: return "Relaunch"
+            case .openSettings: return "Open Settings"
             }
         }
         var runPath: String {
             switch self {
             case .mount: return "/run/mount"
             case .resumeDownloads: return "/run/pause-downloads"
-            case .none, .relaunch: return ""
+            case .none, .relaunch, .openSettings: return ""
             }
         }
     }
@@ -123,6 +124,88 @@ struct LightCause: Equatable {
         default:
             return ("other-\(code?.rawValue ?? 0)", "status check failed",
                     (error?.localizedDescription ?? "No response.") + " Check the Health URL in \(settings).")
+        }
+    }
+
+    // MARK: Rejected credentials
+    //
+    // Being locked out has to show: Charopos then can't see an app's warnings, and
+    // a green light would claim everything is fine when it simply doesn't know.
+
+    static func keyRejected(_ id: String, whereToFind: String) -> LightCause {
+        LightCause(key: "key-\(id)", what: "API key rejected",
+                   fix: "It is running, but refused the API key Charopos has, so its warnings and queue can't be read. Copy the current key from \(whereToFind) and paste it into Settings → Services.",
+                   action: .openSettings)
+    }
+
+    /// SABnzbd's refusal says which check failed; only some are about the key.
+    static func sabRefused(status: Int, body: String) -> LightCause? {
+        let said = redact(body)
+        if body.count < 500, body.lowercased().contains("api key") {
+            return keyRejected("sab", whereToFind: "SABnzbd → Config → General (the API Key, not the NZB Key)")
+        }
+        guard status == 401 || status == 403 else { return nil }
+        return LightCause(key: "sab-refused", what: "refused Charopos's request",
+                          fix: "SABnzbd answered: \u{201C}\(said.isEmpty ? "HTTP \(status)" : said)\u{201D}\n\nCheck the access and hostname settings in SABnzbd → Config.")
+    }
+
+    static let plexRefused = LightCause(
+        key: "plex-token", what: "refused Charopos's access",
+        fix: "Plex is running, but rejected the local access token it keeps on this Mac, so active streams can't be shown. Relaunching Plex renews the token.",
+        action: .relaunch)
+
+    /// Pi-hole v6 `/auth`. 429 (rate limit, or too many sessions) isn't a verdict on
+    /// the password, so it says nothing.
+    static func piholeRefused(status: Int) -> LightCause? {
+        guard status == 400 || status == 401 else { return nil }
+        return LightCause(key: "pihole-login", what: "password rejected",
+                          fix: "Pi-hole is running, but refused the password Charopos has, so it can't tell whether blocking is on. Enter the right one in Settings → Services → PiHole. If Pi-hole uses two-factor sign-in, create an app password there and use that. Charopos tries again every 3 minutes.",
+                          action: .openSettings)
+    }
+
+    /// qBittorrent answers a wrong login with "Fails." and bans the address after
+    /// repeated failures (403).
+    static func qbitRefused(status: Int, body: String) -> LightCause? {
+        if status == 403 {
+            return LightCause(key: "qbit-banned", what: "blocking sign-ins from this Mac",
+                              fix: "qBittorrent bans an address for a while after several failed sign-ins. Check the username and password in Settings → Services, then restart qBittorrent or wait for the ban to end.",
+                              action: .openSettings)
+        }
+        guard status == 401 || body == "Fails." else { return nil }
+        return LightCause(key: "qbit-login", what: "username or password rejected",
+                          fix: "qBittorrent is running, but refused the sign-in, so its downloads can't be read. Check the WebUI username and password in Settings → Services. Charopos tries again every 15 minutes.",
+                          action: .openSettings)
+    }
+
+    /// `ssh` run with BatchMode against the UniFi console. nil = not about identity.
+    static func unifiSSHRefused(_ stderr: String) -> LightCause? {
+        if stderr.contains("HOST IDENTIFICATION HAS CHANGED") {
+            return LightCause(key: "unifi-hostkey", what: "SSH identity changed",
+                              fix: "The console is presenting a different SSH host key than this Mac remembers, so the update check was blocked. That is expected after a factory reset or replacement. If neither happened, find out why first. To accept the new key, run ssh-keygen -R followed by the console's address in Terminal.")
+        }
+        guard stderr.contains("Permission denied") else { return nil }
+        return LightCause(key: "unifi-ssh", what: "SSH key rejected",
+                          fix: "The console is running, but refused Charopos's SSH key, so updates can't be checked. UniFi updates can remove installed keys. Add the public key to the console again, and check the SSH Key Path in Settings → Services → UniFi.",
+                          action: .openSettings)
+    }
+
+    /// DSM `SYNO.API.Auth` error codes that need someone to act; others (busy,
+    /// internal) are left to the next try. A NAS signs in per unit, but units that
+    /// fail alike share a line.
+    static func dsmRefused(code: Int) -> LightCause? {
+        let retry = " Charopos tries again every 10 minutes, so it won't trip DSM's auto-block."
+        let blind = "The unit is online, but Charopos can't sign in to DSM, so it can't see crashed volumes or DSM updates. "
+        func cause(_ what: String, _ fix: String, _ action: Action = .openSettings) -> LightCause {
+            LightCause(key: "dsm-login-\(code)", what: what, fix: blind + fix + retry, action: action)
+        }
+        switch code {
+        case 400: return cause("DSM username or password rejected", "Check them in Settings → Services → Synology.")
+        case 401: return cause("DSM account is disabled", "Enable it in DSM → Control Panel → User & Group, or use another account.")
+        case 402: return cause("DSM account lacks permission", "Give the account access to DSM in Control Panel → User & Group → Applications.")
+        case 403, 404, 406: return cause("DSM wants two-factor sign-in", "Charopos can't enter codes. Use an account without two-factor sign-in, with only the access it needs.")
+        case 407: return cause("DSM has blocked this Mac's address", "Remove it from the block list in DSM → Control Panel → Security → Protection, and check the password in Settings → Services → Synology.")
+        case 408, 409, 410: return cause("DSM password has expired", "Sign in to DSM to set a new password, then update it in Settings → Services → Synology.")
+        default: return nil
         }
     }
 

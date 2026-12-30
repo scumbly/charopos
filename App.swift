@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var windowVisibleBeforeSleep = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Runner.shared.openSettingsHandler = { [weak self] in self?.openSettings() }
         AppDelegate.shared = self
         let runner = Runner.shared
         // startPolling() loads the config first — setupComplete must be known before
