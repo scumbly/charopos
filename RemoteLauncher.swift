@@ -798,7 +798,7 @@ struct RemoteContentView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         let desktopOrder = ["mount", "iperf", "inventory", "kickstart", "kickstart-jellyfin",
                                             "scan-libraries", "clear-transcode", "check-updates",
-                                            "pause-downloads", "bazarr-search", "backup", "pihole-gravity", "reboot"]
+                                            "pause-downloads", "pihole-blocking", "bazarr-search", "backup", "pihole-gravity", "reboot"]
                     ForEach(model.items
                         .filter { desktopOrder.contains($0.id) && $0.placement == "main" }
                         .sorted { (desktopOrder.firstIndex(of: $0.id) ?? 99) < (desktopOrder.firstIndex(of: $1.id) ?? 99) }
@@ -1014,7 +1014,7 @@ struct RemoteContentView: View {
     @ViewBuilder
     private func row(for item: RemoteItem) -> some View {
         HStack(spacing: 3.6) {   // v4.78: gap trimmed a further 10% (was 4)
-            if item.id == "pause-downloads" && item.action != "progress" {
+            if ["pause-downloads", "pihole-blocking"].contains(item.id) && item.action != "progress" {
                 // Toggle: both states POST /run (which flips pause). action "stop" = active
                 // (tap to pause → pause icon), "run" = paused (tap to resume → play icon).
                 let active = (item.action == "stop")
@@ -1426,6 +1426,7 @@ final class RemoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             ("clear-transcode",    "Clear Transcode Cache", "trash"),
             ("check-updates",      "Check for Updates",     "arrow.clockwise"),
             ("pause-downloads",    "Pause Downloads",       "pause.circle"),   // title set dynamically in menuWillOpen
+            ("pihole-blocking",    "Pause Ad Blocking",     "hand.raised"),    // title set dynamically in menuWillOpen
             ("bazarr-search",      "Search Subtitles",      "captions.bubble"),
             ("backup",             "Back Up Now",           "externaldrive.badge.timemachine"),
             ("pihole-gravity",     "Update Pi-hole Gravity","shield.lefthalf.filled"),
@@ -1490,6 +1491,10 @@ final class RemoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 // action "stop" = downloads active (offer Pause); else offer Resume.
                 let active = model.items.first(where: { $0.id == "pause-downloads" })?.action == "stop"
                 item.title = active ? "Pause Downloads" : "Resume Downloads"
+            }
+            if id == "pihole-blocking" {
+                let active = model.items.first(where: { $0.id == "pihole-blocking" })?.action == "stop"
+                item.title = active ? "Pause Ad Blocking" : "Resume Ad Blocking"
             }
         }
         if let u = updateMenuItem {

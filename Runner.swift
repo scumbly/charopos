@@ -125,6 +125,11 @@ final class Runner: ObservableObject {
                    fileName: "",
                    longRunning: false,
                    info: "Pauses or resumes active downloads on your download clients — SABnzbd (via its API) and qBittorrent (via its Web API) — in one tap. The button reflects the current state: it reads \"Pause Downloads\" while downloads are active and \"Resume Downloads\" once paused.\n\nHandy before running updates, freeing bandwidth for something else, or quieting the server without stopping the apps. Only the clients you have enabled in Settings are affected."),
+        ScriptItem(id: "pihole-blocking",
+                   title: "Pi-hole Ad Blocking",
+                   fileName: "",
+                   longRunning: false,
+                   info: "Pauses or resumes ad blocking on your Pi-hole. DNS keeps working while it is paused; ads and trackers just aren't filtered, for every device that uses the Pi-hole.\n\nUse it to check whether Pi-hole is what's breaking a site. Blocking stays off until you resume it, and the PiHole light is orange the whole time as a reminder. Needs the Pi-hole app password in Settings."),
         ScriptItem(id: "check-updates",
                    title: "Check for Updates",
                    fileName: "",
@@ -434,7 +439,7 @@ final class Runner: ObservableObject {
     static let optionalActionIDs: Set<String> = [
         "mount", "iperf", "inventory", "kickstart", "reboot",
         // v4.65 Tier 1 + Tier 2 additions.
-        "backup", "pause-downloads", "check-updates", "pihole-gravity",
+        "backup", "pause-downloads", "check-updates", "pihole-gravity", "pihole-blocking",
         "kickstart-jellyfin", "scan-libraries", "clear-transcode", "bazarr-search",
     ]
     /// Actions the config has never seen are auto-hidden on load so roster growth
@@ -481,7 +486,7 @@ final class Runner: ObservableObject {
     private static let mainClampPriority = [
         "mount", "kickstart", "reboot", "iperf", "inventory",
         "kickstart-jellyfin", "scan-libraries", "clear-transcode",
-        "check-updates", "pause-downloads", "backup", "pihole-gravity", "bazarr-search",
+        "check-updates", "pause-downloads", "pihole-blocking", "backup", "pihole-gravity", "bazarr-search",
     ]
 
     /// Enforce the 6-slot main-window cap defensively on load (migration, hand-edit, or
@@ -547,7 +552,7 @@ final class Runner: ObservableObject {
             case "qbittorrent": qbitDownloadCount = nil; qbitSID = nil
             case "tautulli":    tautulliUpdateAvailable = false
             case "cloudkey": cloudKeyUpdateAvailable = false
-            case "pihole":   piholeUpdateAvailable = false
+            case "pihole":   piholeUpdateAvailable = false; piholeBlocking = nil
             default: break
             }
         }
@@ -574,6 +579,11 @@ final class Runner: ObservableObject {
     private var refusedServices: Set<String> = []
     /// NAS units whose DSM sign-in was refused. Turns an otherwise green light orange.
     @Published var nasLoginCauses: [String: LightCause] = [:]
+    private var plexToken: String?
+    private var plexTokenReadSince: Date?
+    private var plexTokenWaiters: [(String) -> Void] = []
+    /// Pi-hole ad blocking: on, off, or nil while unknown (offline, no password).
+    @Published var piholeBlocking: Bool? = nil
     /// Set by the app delegate, which owns the Settings window.
     var openSettingsHandler: (() -> Void)?
 
@@ -721,6 +731,7 @@ final class Runner: ObservableObject {
         switch item.id {
         case "backup":             backupNow();            return
         case "pause-downloads":    toggleDownloadsPaused(); return
+        case "pihole-blocking":    setPiHoleBlocking(!(piholeBlocking ?? false)); return
         case "check-updates":      checkForUpdatesNow();   return
         case "pihole-gravity":     updatePiHoleGravity();  return
         case "kickstart-jellyfin": kickstartJellyfin();    return
@@ -1424,11 +1435,10 @@ final class Runner: ObservableObject {
     /// Web itself does, and it works regardless of platform.
     private func checkPlexUpdate() {
         guard isEnabled("plex") else { return }
-        let tokenFile = NSHomeDirectory() +
-            "/Library/Application Support/Plex Media Server/.LocalAdminToken"
-        guard let token = try? String(contentsOfFile: tokenFile, encoding: .utf8)
-                                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else { return }
+        withPlexToken { [weak self] in self?.checkPlexUpdate(token: $0) }
+    }
+
+    private func checkPlexUpdate(token: String) {
         guard let base = serviceBase("plex"), let url = URL(string: "\(base)/") else { return }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -1514,11 +1524,43 @@ final class Runner: ObservableObject {
     /// Reads .LocalAdminToken directly — no configuration required.
     private func checkPlexSessions() {
         guard isEnabled("plex") else { return }
-        let tokenFile = NSHomeDirectory() +
-            "/Library/Application Support/Plex Media Server/.LocalAdminToken"
-        guard let token = try? String(contentsOfFile: tokenFile, encoding: .utf8)
-                                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else { return }
+        if let since = plexTokenReadSince {
+            // Still waiting on an earlier read: macOS is asking for permission.
+            if Date().timeIntervalSince(since) > 15 { setRefusal(.plexTokenBlocked, for: "plex") }
+            return
+        }
+        withPlexToken { [weak self] in self?.checkPlexSessions(token: $0) }
+    }
+
+    /// Read Plex's local token off the main thread. After every new build macOS asks
+    /// the user before letting Charopos into another app's data, and the read blocks
+    /// until they answer; on the main thread that froze the whole app at launch.
+    private func withPlexToken(_ use: @escaping (String) -> Void) {
+        plexTokenWaiters.append(use)
+        guard plexTokenReadSince == nil else { return }
+        plexTokenReadSince = Date()
+        let path = NSHomeDirectory() + "/Library/Application Support/Plex Media Server/.LocalAdminToken"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = Result { try String(contentsOfFile: path, encoding: .utf8) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.plexTokenReadSince = nil
+                let waiters = self.plexTokenWaiters
+                self.plexTokenWaiters = []
+                switch result {
+                case .success(let raw):
+                    let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.plexToken = token.isEmpty ? nil : token
+                    if !token.isEmpty { waiters.forEach { $0(token) } }
+                case .failure(let error):
+                    self.plexToken = nil
+                    if (error as? CocoaError)?.code == .fileReadNoPermission { self.setRefusal(.plexTokenBlocked, for: "plex") }
+                }
+            }
+        }
+    }
+
+    private func checkPlexSessions(token: String) {
         guard let base = serviceBase("plex"), let url = URL(string: "\(base)/status/sessions") else { return }
         var req = URLRequest(url: url, timeoutInterval: 5)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -2105,7 +2147,7 @@ final class Runner: ObservableObject {
             + services.map { $0.url ?? "" } + nasUnits.map { $0.id + $0.checkURL }
         guard current != loadedCredentials else { return }
         loadedCredentials = current
-        piholeSID = nil; piholeNextAuth = .distantPast
+        piholeSID = nil; piholeNextAuth = .distantPast; piholeBlocking = nil
         qbitSID = nil; qbitNextAuth = .distantPast
         synoSessions = [:]; synoNextAuth = [:]; nasLoginCauses = [:]
         // Every warning comes from a credentialed check; the next poll restates it.
@@ -2303,8 +2345,8 @@ final class Runner: ObservableObject {
         case .none: break
         case .openSettings: openSettingsHandler?()
         case .mount: if let item = Self.items.first(where: { $0.id == "mount" }) { run(item) }
-        // The route is a toggle; the dialog may have sat open since it was true.
-        case .resumeDownloads: if downloadsPaused { toggleDownloadsPaused() }
+        case .resumeDownloads: resumeDownloads()
+        case .resumeBlocking: setPiHoleBlocking(true)
         case .relaunch:
             for id in issue.members { restartService(id, label: services.first { $0.id == id }?.label ?? id) }
         }
@@ -2927,6 +2969,63 @@ final class Runner: ObservableObject {
         return fallback
     }
 
+    /// Unlike the toggles, these are safe to trigger from an explanation that may
+    /// have sat open since it was true.
+    func resumeDownloads() { if downloadsPaused { toggleDownloadsPaused() } }
+
+    /// Turn Pi-hole ad blocking on or off (off lasts until turned on again).
+    func setPiHoleBlocking(_ on: Bool) {
+        let id = "pihole-blocking", verb = on ? "Resume" : "Pause"
+        guard states[id] != .running else { return }
+        func fail(_ why: String) {
+            AppLog.shared.write("\(verb) Ad Blocking: FAILED — \(why)")
+            markFinished(id, ok: false)
+        }
+        guard isEnabled("pihole"), !piholePassword.isEmpty else {
+            return fail("PiHole is turned off or has no app password in Settings → Services → PiHole")
+        }
+        states[id] = .running
+        ensurePiHoleSession { [weak self] sid in
+            guard let self else { return }
+            guard let sid, let base = self.piholeAPIBase, let url = URL(string: "\(base)/dns/blocking") else {
+                return fail("couldn't sign in to Pi-hole")
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue(sid, forHTTPHeaderField: "X-FTL-SID")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["blocking": on, "timer": NSNull()] as [String: Any])
+            self.dsmSession.dataTask(with: req) { [weak self] data, resp, error in
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if code == 401 { self.piholeSID = nil }
+                    // Pi-hole reports the resulting state; trust that, not the request.
+                    guard code == 200, let json, json["blocking"] as? String == (on ? "enabled" : "disabled") else {
+                        return fail(error?.localizedDescription ?? "Pi-hole answered HTTP \(code)")
+                    }
+                    AppLog.shared.write("\(verb) Ad Blocking: done")
+                    self.applyPiHoleBlocking(json)
+                    self.markFinished(id)
+                }
+            }.resume()
+        }
+    }
+
+    /// `/dns/blocking` as reported by Pi-hole → light and toggle.
+    private func applyPiHoleBlocking(_ json: [String: Any]) {
+        let blocking = json["blocking"] as? String
+        let state: Bool? = blocking == "enabled" ? true : blocking == "disabled" ? false : nil
+        if piholeBlocking != state { piholeBlocking = state }
+        let disabled = state == false
+        if disabled != (serviceWarnings["pihole"] ?? false) {
+            AppLog.shared.write("Warning: PiHole \(disabled ? "disabled" : "re-enabled")")
+        }
+        serviceWarnings["pihole"] = disabled
+        setWarnCause(disabled ? .piholeDisabled(onTimer: json["timer"] is NSNumber) : nil, for: "pihole")
+    }
+
     private func markFinished(_ id: String, ok: Bool = true) {
         states[id] = .finished(code: ok ? 0 : 1, at: Date())
         if ok { actionLastRun[id] = Date() }
@@ -3048,11 +3147,7 @@ final class Runner: ObservableObject {
         var pending = 0
         // Plex: refresh all sections. Uses the local admin token (no config needed).
         if isEnabled("plex") {
-            let tokenFile = NSHomeDirectory() +
-                "/Library/Application Support/Plex Media Server/.LocalAdminToken"
-            if let token = try? String(contentsOfFile: tokenFile, encoding: .utf8)
-                                     .trimmingCharacters(in: .whitespacesAndNewlines),
-               !token.isEmpty,
+            if let token = plexToken,   // kept current by the session poll
                let base = serviceBase("plex"),
                let url = URL(string: "\(base)/library/sections/all/refresh") {
                 pending += 1
@@ -3797,13 +3892,8 @@ final class Runner: ObservableObject {
         ensurePiHoleSession { [weak self] sid in
             guard let self, let sid else { return }
             self.piholeGET("dns/blocking", sid: sid) { [weak self] json in
-                guard let self, let blocking = json?["blocking"] as? String else { return }
-                let disabled = (blocking == "disabled")
-                if disabled != (self.serviceWarnings["pihole"] ?? false) {
-                    AppLog.shared.write("Warning: PiHole \(disabled ? "disabled" : "re-enabled")")
-                }
-                self.serviceWarnings["pihole"] = disabled
-                self.setWarnCause(disabled ? .piholeDisabled(onTimer: json?["timer"] is NSNumber) : nil, for: "pihole")
+                guard let self, let json, json["blocking"] is String else { return }
+                self.applyPiHoleBlocking(json)
             }
             self.piholeGET("info/version", sid: sid) { [weak self] json in
                 guard let self, let version = json?["version"] as? [String: Any] else { return }
@@ -4197,7 +4287,7 @@ final class Runner: ObservableObject {
         nasAlertState = [:]
         volumeHealth  = [:]
         serviceDownCauses = [:]; serviceWarnCauses = [:]
-        refusedServices = []; nasLoginCauses = [:]
+        refusedServices = []; nasLoginCauses = [:]; piholeBlocking = nil
         certMismatchHosts = []
         storageCauses = [:]
         // Health/queue/NAS/volume state restores on the next 2s/10s pollAll, but the
@@ -4215,7 +4305,7 @@ final class Runner: ObservableObject {
         serviceHealth = Dictionary(services.map { ($0.id, true) }, uniquingKeysWith: { a, _ in a })
         serviceWarnings = [:]
         serviceDownCauses = [:]; serviceWarnCauses = [:]
-        refusedServices = []; nasLoginCauses = [:]
+        refusedServices = []; nasLoginCauses = [:]; piholeBlocking = nil
         sabQueueCount = nil; sonarrQueueCount = nil; radarrQueueCount = nil; lidarrQueueCount = nil
         plexStreamCount = nil
         sabUpdateAvailable = false; cloudKeyUpdateAvailable = false
@@ -4423,6 +4513,12 @@ final class Runner: ObservableObject {
             if state(of: item) == .running { return ("Working…", "blue", "progress") }
             return downloadsPaused ? ("Paused", "secondary", "run")
                                    : ("Active", "green", "stop")
+        case "pihole-blocking":
+            // Same toggle convention: "stop" while blocking (tap pauses), else "run".
+            if state(of: item) == .running { return ("Working…", "blue", "progress") }
+            if piholePassword.isEmpty { return ("Needs the Pi-hole password", "secondary", "run") }
+            guard let on = piholeBlocking else { return ("Status unknown", "secondary", "run") }
+            return on ? ("Active", "green", "stop") : ("Paused", "secondary", "run")
         // v4.79: never-run fallbacks emptied — the description just restated the
         // button; the row shows only the timestamp once it has actually run.
         case "backup":

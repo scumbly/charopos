@@ -259,6 +259,11 @@ struct ContentView: View {
                 actionIconButton(paused ? "play.fill" : "pause.fill", paused ? "Resume" : "Pause") {
                     runner.run(item)
                 }
+            } else if item.id == "pihole-blocking" {
+                let blocking = status.action == "stop"
+                actionIconButton(blocking ? "pause.fill" : "play.fill", blocking ? "Pause ad blocking" : "Resume ad blocking") {
+                    runner.run(item)
+                }
             } else if item.id == "reboot" {
                 actionIconButton("play.fill", "Reboot") { confirmReboot = true }
                     .alert("Reboot the server?", isPresented: $confirmReboot) {
@@ -664,7 +669,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     let desktopOrder = ["mount", "iperf", "inventory", "kickstart", "kickstart-jellyfin",
                                         "scan-libraries", "clear-transcode", "check-updates",
-                                        "pause-downloads", "bazarr-search", "backup", "pihole-gravity", "reboot"]
+                                        "pause-downloads", "pihole-blocking", "bazarr-search", "backup", "pihole-gravity", "reboot"]
                     ForEach(Runner.items
                         .filter { desktopOrder.contains($0.id) && runner.showsInMainWindow($0.id) }
                         .sorted { (desktopOrder.firstIndex(of: $0.id) ?? 99) < (desktopOrder.firstIndex(of: $1.id) ?? 99) }

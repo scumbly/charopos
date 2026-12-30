@@ -206,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             ("clear-transcode",    "Clear Transcode Cache", "trash"),
             ("check-updates",      "Check for Updates",     "arrow.clockwise"),
             ("pause-downloads",    "Pause Downloads",       "pause.circle"),   // title set dynamically in menuWillOpen
+            ("pihole-blocking",    "Pause Ad Blocking",     "hand.raised"),    // title set dynamically in menuWillOpen
             ("bazarr-search",      "Search Subtitles",      "captions.bubble"),
             ("backup",             "Back Up Now",           "externaldrive.badge.timemachine"),
             ("pihole-gravity",     "Update Pi-hole Gravity","shield.lefthalf.filled"),
@@ -258,6 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             switch id {
             case "iperf":           item.title = runner.iperfAlive ? "Stop iPerf3" : "Start iPerf3"
             case "pause-downloads": item.title = runner.downloadsPaused ? "Resume Downloads" : "Pause Downloads"
+            case "pihole-blocking": item.title = runner.piholeBlocking == true ? "Pause Ad Blocking" : "Resume Ad Blocking"
             default: break
             }
         }
@@ -543,7 +545,7 @@ struct CharoposApp: App {
                     Button("Kickstart Jellyfin") { runner.run(item) }
                         .keyboardShortcut("j", modifiers: [.command, .shift])
                 }
-                // v4.65 actions — each gets a ⇧⌘ mnemonic (L/T/U/D/S/B/G); none collide
+                // v4.65 actions — each gets a ⇧⌘ mnemonic (L/T/U/D/A/S/B/G); none collide
                 // with the existing R/P/I/K/J or the app-level ⌘, / ⌘?. The cue renders
                 // automatically in the menu.
                 if runner.showsInMenu("scan-libraries"), let item = runner.item(withID: "scan-libraries") {
@@ -561,6 +563,10 @@ struct CharoposApp: App {
                 if runner.showsInMenu("pause-downloads"), let item = runner.item(withID: "pause-downloads") {
                     Button(runner.downloadsPaused ? "Resume Downloads" : "Pause Downloads") { runner.run(item) }
                         .keyboardShortcut("d", modifiers: [.command, .shift])
+                }
+                if runner.showsInMenu("pihole-blocking"), let item = runner.item(withID: "pihole-blocking") {
+                    Button(runner.piholeBlocking == true ? "Pause Ad Blocking" : "Resume Ad Blocking") { runner.run(item) }
+                        .keyboardShortcut("a", modifiers: [.command, .shift])
                 }
                 if runner.showsInMenu("bazarr-search"), let item = runner.item(withID: "bazarr-search") {
                     Button("Search Subtitles") { runner.run(item) }

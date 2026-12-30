@@ -816,11 +816,12 @@ function render(s) {
   $("rows").innerHTML = (s.items || []).filter(it => !["arr", "sab-update", "dsm-update", "watch"].includes(it.id)).map(it => {
     const color = ["green","red","blue"].includes(it.color) ? it.color : "";
     let control;
-    if (it.id === "pause-downloads") {
+    if (it.id === "pause-downloads" || it.id === "pihole-blocking") {
+      const what = it.id === "pihole-blocking" ? "ad blocking" : "downloads";
       // Toggle: both states POST /run (which flips pause). Icon reflects the current state —
       // action "stop" means downloads are active (pause icon), "run" means paused (play icon).
       const active = it.action === "stop";
-      control = `<button class="iconbtn" aria-label="${active ? "Pause" : "Resume"}" title="${active ? "Pause downloads" : "Resume downloads"}" onclick="act('POST','/run/${it.id}')">${active ? ICON.pause : ICON.play}</button>`;
+      control = `<button class="iconbtn" aria-label="${active ? "Pause" : "Resume"} ${what}" title="${active ? "Pause" : "Resume"} ${what}" onclick="act('POST','/run/${it.id}')">${active ? ICON.pause : ICON.play}</button>`;
     }
     else if (it.action === "stop")
       control = `<button class="iconbtn" aria-label="Stop" title="Stop" onclick="act('POST','/stop/${it.id}')">${ICON.stop}</button>`;

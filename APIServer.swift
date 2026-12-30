@@ -267,6 +267,15 @@ final class APIServer {
             AppLog.shared.write("Remote: force reboot")
             runner.rebootServer(force: true)
             return response(200, ["ok": true])
+        // Explanation buttons: one-way, unlike the toggles behind the action rows.
+        case ("POST", "/run/resume-downloads"):
+            AppLog.shared.write("Remote: resume downloads")
+            runner.resumeDownloads()
+            return response(200, ["ok": true])
+        case ("POST", "/run/resume-blocking"):
+            AppLog.shared.write("Remote: resume ad blocking")
+            runner.setPiHoleBlocking(true)
+            return response(200, ["ok": true])
         case ("POST", "/run/kickstart"):
             AppLog.shared.write("Remote: kickstart Plex")
             runner.kickstartPlex()

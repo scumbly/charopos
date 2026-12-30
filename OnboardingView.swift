@@ -343,7 +343,7 @@ struct OnboardingView: View {
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .windowBackgroundColor)))
             }
-            Text("NAS Refresh also runs automatically at boot when enabled. Changeable anytime in Settings → Services → Actions.")
+            Text("NAS Refresh also runs automatically at boot when enabled. Changeable anytime in Settings → Actions.")
                 .font(.caption).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer()
@@ -465,7 +465,7 @@ struct OnboardingView: View {
         json["disabledActions"] = Array(Runner.optionalActionIDs.subtracting(keptActions))
         // v4.66 placements: chosen actions go to the Main Window, the rest to None.
         // (Onboarding's checklist maps to Main Window; fine-grained Menu-Only routing
-        // lives in Settings → Services → Actions afterward.)
+        // lives in Settings → Actions afterward.)
         var placements: [String: String] = [:]
         for id in Runner.optionalActionIDs {
             placements[id] = keptActions.contains(id) ? "main" : "none"

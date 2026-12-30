@@ -39,12 +39,13 @@ struct LightCause: Equatable {
     /// `relaunch` and `openSettings` are offered only in the server app; the others are run routes
     /// (`runPath`) that the web and Remote can also trigger.
     enum Action: String {
-        case none, mount, resumeDownloads, relaunch, openSettings
+        case none, mount, resumeDownloads, resumeBlocking, relaunch, openSettings
         var label: String {
             switch self {
             case .none: return ""
             case .mount: return "Run NAS Refresh"
             case .resumeDownloads: return "Resume Downloads"
+            case .resumeBlocking: return "Resume Ad Blocking"
             case .relaunch: return "Relaunch"
             case .openSettings: return "Open Settings"
             }
@@ -52,7 +53,8 @@ struct LightCause: Equatable {
         var runPath: String {
             switch self {
             case .mount: return "/run/mount"
-            case .resumeDownloads: return "/run/pause-downloads"
+            case .resumeDownloads: return "/run/resume-downloads"
+            case .resumeBlocking: return "/run/resume-blocking"
             case .none, .relaunch, .openSettings: return ""
             }
         }
@@ -153,6 +155,10 @@ struct LightCause: Equatable {
         key: "plex-token", what: "refused Charopos's access",
         fix: "Plex is running, but rejected the local access token it keeps on this Mac, so active streams can't be shown. Relaunching Plex renews the token.",
         action: .relaunch)
+
+    static let plexTokenBlocked = LightCause(
+        key: "plex-blocked", what: "macOS is blocking access to Plex's data",
+        fix: "Plex is running, but Charopos can't read the token Plex keeps on this Mac, so active streams can't be shown. macOS asks about this after each Charopos update: look for a permission prompt on this Mac's screen and click Allow. If there isn't one, quit and reopen Charopos to be asked again.")
 
     /// Pi-hole v6 `/auth`. 429 (rate limit, or too many sessions) isn't a verdict on
     /// the password, so it says nothing.
@@ -263,8 +269,8 @@ struct LightCause: Equatable {
     static func piholeDisabled(onTimer: Bool) -> LightCause {
         LightCause(key: "pihole-off", what: "ad blocking is turned off",
                    fix: "DNS still works, but nothing is being blocked. " + (onTimer
-                        ? "It is on a timer and will turn itself back on."
-                        : "Turn blocking back on in Pi-hole's admin page."))
+                        ? "It is on a timer and will turn itself back on, or you can resume it now."
+                        : "It stays off until you resume it."), action: .resumeBlocking)
     }
 
     static let tailscaleDown = LightCause(

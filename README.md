@@ -103,7 +103,7 @@ Services Charopos doesn't know about aren't supported as first-class integration
 
 ## One-tap actions
 
-Thirteen are available; you choose which appear and where (**None**, **Menu Only**, or **Main Window**) in Settings → Services → Actions. The main window holds six at a time.
+Fourteen are available; you choose which appear and where (**None**, **Menu Only**, or **Main Window**) in Settings → Actions. The main window holds six at a time.
 
 An action reports back while it runs — a spinner on its own row, a progress bar, and its output streaming into the log pane — so you can see it working rather than guessing:
 
@@ -117,6 +117,7 @@ An action reports back while it runs — a spinner on its own row, a progress ba
 | Clear Transcode Cache | Deletes Plex/Jellyfin transcode temp files. |
 | Check for Updates | Refreshes every update check immediately. |
 | Pause / Resume Downloads | Toggles SABnzbd and qBittorrent together. |
+| Pause / Resume Ad Blocking | Turns Pi-hole ad blocking off and on for the whole network. |
 | Search Subtitles | Asks Bazarr to search for missing subtitles. |
 | Update Pi-hole Gravity | Rebuilds Pi-hole's blocklists over SSH. |
 | Back Up Now | Starts a Time Machine backup. |

@@ -70,7 +70,7 @@ struct PreferencesView: View {
     @State private var certsRevision = 0                       // bumped to re-read CertPinStore after a reset
     @State private var storageSelection:  String? = nil   // "nas:<id>" or "vol:<id>"
     @State private var servicesSelection: String? = nil   // service id, or "synology"/"prowl"
-    enum TopTab { case notifications, storage, services }
+    enum TopTab { case notifications, storage, services, actions }
     @State private var topTab: TopTab = .services   // open on the first (leftmost) tab
     @State private var savePending: DispatchWorkItem? = nil
     /// True until one runloop turn after load() finishes populating @State, so the
@@ -307,6 +307,8 @@ struct PreferencesView: View {
                              isSelected: topTab == .services) { topTab = .services }
                 TopTabButton(title: "Storage", systemImage: "externaldrive",
                              isSelected: topTab == .storage) { topTab = .storage }
+                TopTabButton(title: "Actions", systemImage: "play.square.stack",
+                             isSelected: topTab == .actions) { topTab = .actions }
                 TopTabButton(title: "Notifications", systemImage: "bell",
                              isSelected: topTab == .notifications) { topTab = .notifications }
             }
@@ -322,6 +324,7 @@ struct PreferencesView: View {
                 case .notifications: notificationsPane
                 case .storage:       storagePane
                 case .services:      servicesPane
+                case .actions:       ScrollView { actionsDetail }
                 }
             }
             .frame(minHeight: 460)
@@ -466,7 +469,6 @@ struct PreferencesView: View {
                     integrationRow("prowl",    "Prowl").tag("prowl")
                     integrationRow("remote",   "Remote Access").tag("remote")
                     integrationRow("certs",    "Certificates").tag("certs")
-                    integrationRow("actions",  "Actions").tag("actions")
                 }
             }
             .listStyle(.sidebar)
@@ -492,8 +494,6 @@ struct PreferencesView: View {
                 remoteAccessDetail
             } else if sel == "certs" {
                 certificatesDetail
-            } else if sel == "actions" {
-                actionsDetail
             } else if let svc = Runner.serviceDefaults.first(where: { $0.id == sel }) {
                 serviceDetail(svc)
             } else {
@@ -848,6 +848,7 @@ struct PreferencesView: View {
         ("clear-transcode",    "Clear Transcode Cache", "trash",           "Delete Plex/Jellyfin transcode temp files to reclaim space."),
         ("check-updates",      "Check for Updates",     "arrow.clockwise", "Refresh every update badge now instead of waiting for the hourly check."),
         ("pause-downloads",    "Pause / Resume Downloads", "pause.circle", "Toggle pause on SABnzbd and qBittorrent in one tap."),
+        ("pihole-blocking",    "Pause / Resume Ad Blocking", "hand.raised", "Turn Pi-hole ad blocking off and on for the whole network (needs the Pi-hole app password)."),
         ("bazarr-search",      "Search Subtitles",      "captions.bubble", "Ask Bazarr to search for missing subtitles (needs a Bazarr API key)."),
         ("backup",             "Back Up Now",           "externaldrive.badge.timemachine", "Start a Time Machine backup immediately (a destination must already be set up)."),
         ("pihole-gravity",     "Update Pi-hole Gravity","shield.lefthalf.filled", "SSH to Pi-hole and rebuild its blocklist database (pihole -g)."),
